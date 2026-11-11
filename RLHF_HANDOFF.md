@@ -1,0 +1,420 @@
+# RLHF project — handoff
+
+Scoping and measured budget for the next project, carried over from the LLaMA-from-scratch
+build. **Nothing is implemented yet**; this is the plan plus the numbers that were expensive
+to derive.
+
+Measured 2025-10-29/30 on this workstation. All timings are one RTX A5000 (GPU 1),
+`gym` conda env, torch 2.14.0+cu130, transformers 5.2.0.
+
+---
+
+## 1. Starting assets
+
+| | |
+|---|---|
+| policy candidate | `model_states_tiny_fineweb/best_model.pth` — 124.67 M, 32k vocab, 1024 ctx, val 3.1375 |
+| smaller option | tier-1 TinyStories, 41.56 M, 16k vocab, 512 ctx |
+| tokenizer | `tokenizer/tokenizer.json` (32k ByteLevel BPE) — **fixed, see §6** |
+| reward model | `distilbert-base-uncased-finetuned-sst-2-english` — already in the HF cache |
+| hardware | 2× A5000 24 GB, **no NVLink** (measured DDP 1.73×, not 2×) |
+| not installed | `trl`, `peft`, `accelerate`, `bitsandbytes`, `vllm`, `flash-attn` |
+
+Published: [github.com/CloudedLeopard17/llama-from-scratch](https://github.com/CloudedLeopard17/llama-from-scratch),
+[huggingface.co/Neeraj17/llama-124m-fineweb](https://huggingface.co/Neeraj17/llama-124m-fineweb)
+
+---
+
+## 2. The staged plan
+
+| stage | policy | reward | algorithm | why |
+|---|---|---|---|---|
+| **0** | own 124 M | — | LM finetune on IMDB text | get rollouts in-distribution for the classifier |
+| **1** ✅ | own 124 M | SST-2 DistilBERT | **PPO** | done 2026-11-11: 50% → 97% positive, section 8 |
+| **2** | Qwen2.5-0.5B / Llama-3.2-1B | trained RM | SFT → RM → **DPO** | real preference RLHF |
+| 3 (optional) | 0.5–3 B + LoRA | verifiable (correctness) | GRPO | no RM, no critic; GSM8K |
+
+**Stage 1 deliberately has no SFT step.** SFT buys output format, a policy the RM can grade,
+and the KL anchor. Sentiment-steered continuation needs none of those: the format is "keep
+writing this review", a sentiment classifier is meaningful on any fluent English, and the
+base model is a fine KL anchor. Ziegler et al. 2019 ran PPO directly on pretrained GPT-2 for
+this reason. Stage 2 is where SFT becomes non-negotiable.
+
+Datasets for stage 2: `HuggingFaceH4/ultrafeedback_binarized` (~62k pairs, the DPO standard),
+`Anthropic/hh-rlhf` (161k, the original), `stanfordnlp/SHP`. SFT: `HuggingFaceTB/smoltalk`,
+`HuggingFaceH4/ultrachat_200k`, `databricks/databricks-dolly-15k`.
+
+---
+
+## 3. Why 124 M is the right stage-1 policy
+
+Not a compromise. GPT-2 small — 124 M, web-text pretrained, 1024 ctx — is the model in the
+canonical RLHF teaching code, and that is this model feature for feature. The limit is the
+*reward*, not the size: a base model with no SFT gives almost no gradient on "helpfulness",
+so stage 1 uses a style-level reward it can actually move.
+
+Honest caveat: outputs stay unimpressive at 124 M. You see the reward rise and the KL
+constrain it — that's the lesson — but not a model anyone would want to talk to.
+
+### Model-size ceiling (analytic: 16 B/param trainable, 2 B/param frozen bf16)
+
+Assumes a **shared value trunk** (one forward returns logits and values); a separate critic
+network would double the trainable cost.
+
+| policy | PPO fixed (policy+ref+RM) | verdict |
+|---|---|---|
+| 124 M | ~2.4 GB | trivial |
+| 0.5 B | ~9 GB | comfortable |
+| 1 B | ~22 GB | no room for activations → LoRA |
+| 3 B+ | — | LoRA only |
+
+DPO drops the RM, the critic and the rollouts, leaving policy + ref: full-finetune to ~0.5 B
+comfortably, ~1 B tight, LoRA to 3–7 B (the frozen base doubles as the reference — disable
+the adapter and you *have* the ref, so no second copy).
+
+---
+
+## 4. Measured stage-1 budget
+
+### Fixed memory
+
+| component | adds | running |
+|---|---|---|
+| policy + value head, fp32 | 476.6 MiB | 476.6 MiB |
+| frozen reference, bf16 | 249.1 MiB | 725.7 MiB |
+| reward model (67 M, bf16) | 130.7 MiB | 856.4 MiB |
+| AdamW moments | 980.1 MiB | **1836.5 MiB** |
+
+1.79 GiB resident between steps (grads freed by `set_to_none=True`). The value head is
+**768 parameters** — sharing the trunk is what keeps this small. The number that actually
+constrains sizing is the 7.35 GiB measured peak below, dominated by activations and logits.
+
+### Recommended config
+
+**B=256, prompt 32, response 64, optimize microbatch 64, 4 PPO epochs**
+→ **~3.14 s/step, 7.35 GiB peak, 19.1 steps/min, ~4,900 episodes/min**
+
+### Why B=256: cached decode is flat until exactly there
+
+| rollout B | ms/decode step | tok/s | vs B=16 |
+|---|---|---|---|
+| 16 | 11.13 | 1,437 | 1.00× |
+| 64 | 11.15 | 5,738 | 1.00× |
+| 128 | 11.23 | 11,401 | 1.01× |
+| **256** | **11.83** | **21,635** | **1.06×** |
+| 384 | 13.65 | 28,122 | 1.23× |
+| 512 | 17.32 | 29,563 | 1.56× |
+
+16× the batch for 6% more time. Same launch-latency-bound regime the README documents for
+batch-1 decode, read from the other side: a *small* PPO batch is pure waste. Past 256 the
+curve bends — B=512 buys 37% more throughput for 56% more latency.
+
+### Full step grid (measured)
+
+| B | Tp | Tg | micro | epochs | step_s | peak GiB | steps/min |
+|---|---|---|---|---|---|---|---|
+| 256 | 32 | 64 | 32 | 4 | 3.213 | 4.90 | 18.7 |
+| **256** | **32** | **64** | **64** | **4** | **3.061** | **7.35** | **19.6** |
+| 256 | 32 | 64 | 64 | 1 | 1.501 | 7.35 | 40.0 |
+| 256 | 64 | 96 | 64 | 4 | 4.941 | 10.37 | 12.1 |
+| 256 | 32 | 128 | 64 | 4 | 5.412 | 11.09 | 11.1 |
+| 128 | 32 | 64 | 64 | 4 | 1.934 | 7.35 | 31.0 |
+| 512 | 32 | 64 | 64 | 4 | 5.791 | 7.35 | 10.4 |
+
+(Add ~0.08 s to each for the tokenizer bridge in §6, which these runs stubbed out.)
+
+Phase split at 4 epochs: **optimize 2.08 s (68%), rollout + scoring 0.98 s (32%)**.
+Generation is not the bottleneck at these lengths. Response length scales roughly linearly.
+
+### Wall clock
+
+| | |
+|---|---|
+| 200 steps (where TRL's IMDB example converges) | ~10 min |
+| 1,000 steps | ~51 min |
+| 1 hour | ~12 IMDB epochs |
+
+**Use the second GPU for a second experiment, not DDP.** PPO's real difficulty is
+hyperparameter sensitivity — the KL coefficient above all — so two independent runs at 1.0×
+beat one run at 1.73×. At 7.35 GiB both fit with room to spare.
+
+---
+
+## 5. Code changes needed before stage 1
+
+In rough order of importance.
+
+1. **Chunk the KL / old-logprob pass.** This is the only thing that will OOM you, and it's
+   the vocab-sized logits tensor, not the model. At B=512, T=288 a full-batch
+   `log_softmax(...float())` wants 8.79 GiB of bf16 logits plus a 17.58 GiB fp32 copy.
+   Chunking is free:
+
+   | ref pass, B=512 T=160 | time | peak |
+   |---|---|---|
+   | full batch | — | OOM (tried to allocate 10.4 GB) |
+   | chunked, micro=64 | 0.536 s | 3.76 GiB |
+
+   Gather the sampled-token logprobs inside each chunk, discard the logits. Never hold
+   `B × T × 32000` for the whole batch.
+
+2. **Value head on a shared trunk.** Add `trunk()` returning hidden states after the final
+   norm, then `nn.Linear(dim, 1, bias=False)` beside `projection`. One forward → logits and
+   per-token values. 768 extra params vs a second 124 M network.
+
+3. **Parallel prefill in the rollout path.** `batched_generate` walks positions 0…Tp one
+   token at a time before generating. Measured gain from prefilling the prompt in one
+   forward: **1.48× at prompt 32, 2.59× at prompt 128, 1.91× at 256/128.** This was
+   deferred during the LLaMA build; on the PPO critical path it stops being optional.
+
+4. **Return per-token logprobs from `generate`.** Gather `log_softmax(logits)` at the sampled
+   ids *during* the rollout. PPO's ratio needs the logprob under the policy that generated
+   the sample — recomputing afterwards is wasteful and wrong once the policy has moved.
+
+5. **Fixed-length prompts** (sample a fixed 32-token window per review). Left-padding needs
+   a padding mask, and `is_causal=(query.shape[2]==key.shape[2])` is True on the prefill —
+   PyTorch rejects the combination outright:
+   `RuntimeError: _scaled_dot_product_attention: Explicit attn_mask should not be set when is_causal=True`
+   (verified). For ragged prompts later: pass a combined causal+padding mask and force
+   `is_causal=False`. RoPE already takes explicit `positions`, so the offset is handled.
+
+6. **Sampling, not greedy** — temperature + top-p/top-k on the existing decode path. PPO
+   needs exploration.
+
+7. **A frozen reference** — `copy.deepcopy(base).eval()`, `requires_grad_(False)`, bf16.
+
+Also: cast the reward model to bf16. fp32 costs 4.8× for nothing (0.053 s vs 0.011 s at
+B=256, T=29).
+
+---
+
+## 6. Tokenizers — two separate issues
+
+### The policy tokenizer is not a choice
+
+It is welded to the checkpoint. The embedding table is `32000 × 768` indexed by token id;
+row 8460 means `' movie'` because that's what the BPE assigned during 107k steps. A new
+tokenizer produces different merges, so every embedding row points at a different string and
+the checkpoint is noise. **Use `tokenizer/tokenizer.json`** — including for the stage-0 IMDB
+packing, however much better an IMDB-fitted tokenizer would compress reviews. Stage 2 is the
+same rule inverted: a pretrained base ships with its tokenizer and you use that one.
+
+### The reward model's tokenizer *is* a real problem
+
+| | vocab | scheme |
+|---|---|---|
+| policy | 32,000 | ByteLevel BPE |
+| DistilBERT RM | 30,522 | WordPiece |
+
+Same id, unrelated strings — id 1000 is `' dep'` vs `'"'`; id 5000 is `'espite'` vs
+`'knight'`; id 20000 is `' possesses'` vs `'chunk'`. So you must **decode with the policy
+tokenizer, re-encode with the RM's**:
+
+```python
+texts = ptok.decode_batch([s.tolist() for s in seq])
+enc   = rtok(texts, return_tensors='pt', padding=True,
+             truncation=True, max_length=256).to(dev)
+logits = rm(**enc).logits
+reward = logits[:, 1] - logits[:, 0]
+```
+
+Cost at B=256, T=96: decode 0.010 s, encode 0.066 s, RM forward 0.035 s (bf16).
+
+**Do not feed policy ids to the RM with a clamp.** Measured on one clear positive and one
+clear negative:
+
+| | clamp ids | decode → re-encode |
+|---|---|---|
+| positive | −3.377 | **+9.063** |
+| negative | −3.860 | **−8.424** |
+| separation | **0.483** | **17.487** |
+
+The failure mode is insidious: not noise but a near-constant −3.6, which reads as a flat
+reward. Advantages collapse, the policy drifts on the KL term alone, and every loss curve
+looks healthy while nothing is learned.
+
+Three details: score **text, not tokens** (that's the correct semantics — you're rewarding
+the string a reader sees); set `max_length` comfortably above Tp+Tg or the policy learns to
+dump garbage past the truncation point; and score **prompt+response together** for sentiment
+(a continuation's sentiment isn't defined without its opening).
+
+---
+
+## 7. Stage 0: IMDB domain adaptation
+
+~4 minutes. Not SFT — a plain LM finetune so rollouts are in-distribution for the
+classifier. This is why `lvwerra/gpt2-imdb` exists rather than the recipe using plain
+`gpt2`.
+
+### Data
+
+`stanfordnlp/imdb`, **`unsupervised` split** (50k unlabeled reviews, ~15 M tokens). Pack
+with `<|endoftext|>` separators into `./data/tokenized_imdb.bin` (uint16) via
+`tokenize_dataset.ipynb`. **Shuffle reviews before packing** — the validation holdout is the
+contiguous tail of the file.
+
+**Use `unsupervised`, not `train`.** PPO prompts come from the `train` split; adapting on the
+same reviews means the policy has partly memorized their continuations and the reward
+measures recall, not steering.
+
+### CFG
+
+```python
+ddp = False                      # 590 steps; not worth the PCIe all-reduce
+
+data_path: str = './data/tokenized_imdb.bin'
+experiment_name: str = "imdb_adapt"
+valid_size: int = 500_000        # was 20_000_000 -- see landmine below
+
+# architecture unchanged: must match the checkpoint exactly
+max_seq_len = 1024; dim = 768; n_layers = 12
+n_heads_q = 12; n_heads_kv = 4; dropout = 0.0
+multiple_of = 256; ffn_multiplier = None; norm_eps = 1e-6
+
+state_dir: str = "model_states_imdb_adapt"
+init_from: Optional[str] = "model_states_tiny_fineweb/best_model.pth"   # new flag
+last_state: Optional[str] = None
+
+batch_size_train = 24; batch_size_valid = 32
+valid_batches: Optional[int] = None   # whole val set is only 15 batches
+n_epochs = 1
+
+init_lr: float = 3e-5
+min_lr: float = 3e-6
+warmup_steps: int = 30
+max_steps: int = 590
+valid_every_steps: int = 50
+weight_decay = 0.1; betas = (0.9, 0.95)
+```
+
+**`init_lr = 3e-5`**: pretraining peaked at 6e-4 and annealed to 6e-5. Starting above where
+the cosine ended re-energizes weights the schedule spent 107k steps settling — that's the
+catastrophic-forgetting path. Half the final LR moves without undoing.
+
+**`max_steps = 590`**: single GPU at 24 × 1024 = 24,576 tok/step; ~14.5 M train tokens after
+the holdout. Recompute from the real `.bin`: `len(data) // 24576`. At 76,595 tok/s ≈ 3 min.
+
+**`warmup_steps = 30`, `valid_every_steps = 50`**: the defaults (1000 each) both exceed
+`max_steps`, so the LR would never leave warmup and validation would never fire.
+
+### Two landmines
+
+1. **`valid_size = 20_000_000` against a ~15 M-token corpus leaves 0 training tokens** and
+   `Dataset.__len__` returning −1 (verified). Must come down to ~500k.
+
+2. **`last_state` is the wrong resume mechanism** — it also restores the optimizer state and
+   sets `global_step = 107123`, which is `>= max_steps`, so the run exits immediately. Need
+   weights-only init. In `main()`, after `model.to(device)` and before the `last_state`
+   block:
+
+   ```python
+   if args.init_from is not None:
+       assert args.last_state is None, "init_from and last_state are mutually exclusive"
+       d, f = os.path.split(args.init_from)
+       load_model(model, f, d)
+       if args.master_process:
+           print(f"init weights from {args.init_from} (fresh optimizer, step 0)")
+   ```
+
+   Reuses `load_model`, which already touches only `model_state_dict` and already unwraps
+   DDP/compile — no new imports.
+
+### Verification
+
+1. **IMDB val loss drops** — a few tenths. The starting value may already be below 3.1375
+   since reviews are a narrower distribution than FineWeb; watch the delta, not the absolute.
+2. **FineWeb val loss barely moves** — re-evaluate on `tokenized_fineweb.bin`'s validation
+   tail against 3.1375. A rise of 0.05–0.15 is healthy adaptation; past ~0.4 you traded away
+   general fluency and should halve the LR. This is the measurement that validates 3e-5, and
+   it costs ~20 s. Log both to the same TensorBoard run.
+
+---
+
+## 8. Stage 1 result (PPO, complete 2026-11-11)
+
+`PPO/RLHF.ipynb`. Policy = `PolicyWithValue` over the stage-0 adapted checkpoint; reward =
+SST-2 DistilBERT log-odds; frozen bf16 reference; GAE(gamma=1.0, lam=0.95) with whitened
+advantages; 4 inner epochs, B=24, Tp=32, n_gen=64. Run ended at step 48 on the 25-nat KL
+ceiling, ~2 min. Checkpoint step 48.
+
+Evaluated by the notebook's own cells 15-19: 512 prompts strided across the IMDB **test**
+split (label mean 0.49), identical prompts and identical sampling noise per model.
+
+| model | reward (log-odds) | P(positive) | KL/seq | repetition |
+|---|---|---|---|---|
+| reference (stage 0) | -0.013 | 49.5% | 0.00 | 17.1% |
+| **PPO, step 48** | **+7.035** | **95.0%** | 27.15 | 18.7% |
+| (human review text, for scale) | -0.483 | 45.9% | — | — |
+
+The policy moves from a coin flip to near-certain positive sentiment for ~27 nats, with
+repetition within 2 points of the reference's.
+
+**The baseline is the reference model's generations, not the human review text.** Only the
+generations isolate what PPO changed; the human text differs in length, source and
+distribution. They happen to land close here (-0.48 vs -0.01), which makes the wrong
+baseline easy to use without noticing. Seed once before the eval loop rather than per
+batch — per-batch seeding correlates the batches and shifted the reference estimate by
+~0.6 log-odds, enough to move it off the coin flip it should sit on.
+
+A caution for stage 2, learned the hard way here: **IMDB is sorted by label.** `train[:12500]`
+is entirely negative and `train[12500:]` entirely positive, so any contiguous index slice is a
+single class. An earlier version of this section reported 67.6% -> 97.5% from `train[20000:20256]`,
+which is 100% positive reviews — the paired delta was valid but the absolute levels were
+inflated and the baseline was not a coin flip. Stride across the split, and check the label mean.
+
+### What mattered, measured
+
+- **Policy LR is 3e-6, not the stage-0 3e-5.** At 3e-5 the run self-destructs in ~12 steps:
+  reward +1.0 -> -5.2, KL 0.001 -> 233 nats, value loss 5.4 -> 114, output becomes token
+  salad. Diagnostic: last-inner-epoch clip fraction. 3e-5 gives 75%, 3e-6 gives 11.8%;
+  healthy is 5-20%.
+- **The PPO ratio is `exp(logp_new - logps)`** against the rollout's own logprobs, never
+  against `ref_logps`. Using the reference is exactly right on inner epoch 1 and degrades
+  monotonically after: by ~20 updates, ratio mean 26.8, 75.9% clipped, and 17.8% of positive
+  advantages get zero gradient because `min()` picks the constant clipped branch.
+- **The reward model saturates near +7.7 log-odds.** This sets the whole KL budget. beta=0.02
+  reached the same reward as beta=0.2 (7.684 vs 7.690, paired on identical prompts) for 4x the
+  KL — 102 nats against 26 — with repetition at 26.4% against an 17.8% baseline and visibly
+  broken grammar. It scored worse even on its own `r - 0.02*KL` objective, 5.643 vs 7.165.
+  (Those two figures come from the biased sample described above; the comparison is paired, so
+  it stands, but read them as relative.) Past ~30 nats there is no
+  reward left to buy, so additional KL purchases only degeneracy. beta=0.2 with the 25-nat
+  ceiling is the right setting; the lesson is not "tune beta" but "stop when reward plateaus".
+- **Log `Gen/repetition`.** It caught the degradation (18% flat through step 43, then 27, 28,
+  31% as KL passed 40 nats) ahead of anything KL-based. KL is a proxy for damage; repetition
+  measures it.
+- **Checkpoint on `r - beta*KL`, not raw reward.** Raw reward rises monotonically with KL, so
+  it always selects the most divergent model in the run.
+- Memory at B=24 is 4.36 GiB peak, 1.2-2.5 s/step. The slope is 0.104 GiB/sequence on top of
+  0.93 GiB fixed, so B=256 needs ~27.5 GiB and does require the microbatching in section 4;
+  B=64 fits in ~7.6 GiB, matching the section-4 figure.
+- Value loss never drops below ~5 and the critic stays weak. Giving `v_head` its own param
+  group (lr 1e-3, no weight decay) moved end-of-rollout value loss 5.44 -> 3.51 without
+  changing policy drift. Not applied in the final run.
+
+---
+
+## 9. Open / deferred
+
+- Alternative stage-1 policy: the **41 M TinyStories model**, already in-distribution for its
+  own data, so no stage 0 at all. Reward could be a cheap classifier or even a regex
+  ("ends happily", "no character over ten").
+- KV cache preallocation and `enable_gqa` (deferred during the LLaMA build; would help
+  rollouts).
+- The duplicated/forked model definition in `inference-kv-cache.ipynb` vs `model.py` —
+  reconciling these matters more once PPO needs a third variant.
+- ~~Whether to write PPO from scratch or adopt `trl`.~~ Written from scratch; `peft` becomes
+  hard to avoid at stage 2.
+- Directory names with spaces (`Tiny stories/`, `tiny shakespeare/`).
+
+---
+
+## 10. Reproducing these measurements
+
+Harness lived in the session scratchpad (now cleared). It was: `kvmodel.py` (the notebook's
+KV-cache classes as an importable module, plus `PolicyWithValue`), `mem.py` (component
+footprint), `roll.py` (phase timings), `roll2.py` (logits wall, decode flatness, prefill),
+`final.py` (end-to-end step), `tok.py` (tokenizer mismatch and bridge cost).
+
+All ran as `CUDA_VISIBLE_DEVICES=1 ~/anaconda3/envs/gym/bin/python -I <script>`.
+The reward model was built from config (`DistilBertConfig`) for timing, and loaded from the
+HF cache (`HF_HUB_OFFLINE=1`) for the semantic check.

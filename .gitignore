@@ -1,0 +1,12 @@
+# Model checkpoints -- 1.4 GB each, far past GitHub's limits.
+# Regenerate with PPO/imdb_adapt.ipynb (stage 0) then PPO/RLHF.ipynb (stage 1).
+*.pth
+model_states_*/
+
+# Tokenized corpus (31 MB), rebuilt by PPO/prepare_dataset.ipynb
+data/*.bin
+
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
