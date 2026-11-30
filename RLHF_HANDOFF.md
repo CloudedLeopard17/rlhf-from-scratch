@@ -1,8 +1,9 @@
 # RLHF project — handoff
 
-Scoping and measured budget for the next project, carried over from the LLaMA-from-scratch
-build. **Nothing is implemented yet**; this is the plan plus the numbers that were expensive
-to derive.
+Scoping, measured budget and results, carried over from the LLaMA-from-scratch build.
+Stages 0 and 1 completed 2026-11-11 (section 8), stage 2 completed 2026-11-30 (section 9).
+Sections 1-7 are the original plan and the numbers that were expensive to derive; they are
+kept as written, so where a prediction was later measured the result section says so.
 
 Measured 2025-10-29/30 on this workstation. All timings are one RTX A5000 (GPU 1),
 `gym` conda env, torch 2.14.0+cu130, transformers 5.2.0.
@@ -31,7 +32,7 @@ Published: [github.com/CloudedLeopard17/llama-from-scratch](https://github.com/C
 |---|---|---|---|---|
 | **0** | own 124 M | — | LM finetune on IMDB text | get rollouts in-distribution for the classifier |
 | **1** ✅ | own 124 M | SST-2 DistilBERT | **PPO** | done 2026-11-11: 50% → 97% positive, section 8 |
-| **2** | Qwen2.5-0.5B / Llama-3.2-1B | trained RM | SFT → RM → **DPO** | real preference RLHF |
+| **2** ✅ | Qwen2.5-0.5B | implicit (no RM) | SFT → **DPO** | done 2026-11-30: section 9 |
 | 3 (optional) | 0.5–3 B + LoRA | verifiable (correctness) | GRPO | no RM, no critic; GSM8K |
 
 **Stage 1 deliberately has no SFT step.** SFT buys output format, a policy the RM can grade,
@@ -39,6 +40,11 @@ and the KL anchor. Sentiment-steered continuation needs none of those: the forma
 writing this review", a sentiment classifier is meaningful on any fluent English, and the
 base model is a fine KL anchor. Ziegler et al. 2019 ran PPO directly on pretrained GPT-2 for
 this reason. Stage 2 is where SFT becomes non-negotiable.
+
+**Stage 2 shipped without a reward model.** The row above originally read `SFT → RM → DPO`,
+which contradicted §3: DPO's reward is implicit in the policy-vs-reference log-ratio, so no RM
+is trained and none is needed. An explicit RM on the same pairs is still worth building as a
+*baseline* for the implicit reward's 0.604 held-out accuracy (§9), but it is not a dependency.
 
 Datasets for stage 2: `HuggingFaceH4/ultrafeedback_binarized` (~62k pairs, the DPO standard),
 `Anthropic/hh-rlhf` (161k, the original), `stanfordnlp/SHP`. SFT: `HuggingFaceTB/smoltalk`,
@@ -393,7 +399,122 @@ inflated and the baseline was not a coin flip. Stride across the split, and chec
 
 ---
 
-## 9. Open / deferred
+## 9. Stage 2 result (SFT + DPO, complete 2026-11-30)
+
+Policy Qwen2.5-0.5B, `HuggingFaceH4/ultrafeedback_binarized`, full finetune in fp32 on one
+A5000. No `peft`, no `trl` — §3's "full-finetune to ~0.5 B comfortably" held.
+
+### SFT (`DPO/SFT.ipynb`)
+
+`train_sft`, 3 epochs. Epoch 0 wins and the rest overfit:
+
+| epoch | val NLL | val ppl |
+|---|---|---|
+| base, untrained | 1.3545 | 3.870 |
+| **0** | **1.3108** | **3.709** |
+| 1 | 1.3231 | 3.755 |
+| 2 | 1.3792 | 3.972 |
+
+Epoch 2 is worse than the untrained base while train loss fell 1.2953 → 0.8776. **One epoch is
+the whole budget.** Val NLL also understates the gain: the base stops on `<|im_end|>` for 0/4
+prompts (mean 160 tokens, degenerate), SFT for 4/4 (mean 58). Judge SFT by generation, not NLL.
+
+### Reference logprob cache (`DPO/get_ref_logp.ipynb`)
+
+π_ref is frozen, so the completion logprobs are computed once up front — 57,417 × 2 for train,
+1,884 × 2 for valid. That leaves one live model at train time instead of two, and 2 forwards
+per batch instead of 4.
+
+**It must be fp32.** bf16 `log_softmax` plus a bf16 sum quantised the summed logprobs by up to
+4.562 nats (mean 0.816): an 8-bit mantissa gives ~1-nat spacing near −500 and ~4 nats near
+−2000. A *cached* error is a frozen per-example bias, not averaging noise, so it never washes
+out across steps. There is a second reason beyond precision — bf16 matmul reduction order
+depends on tile shape and padding, so a row's logprob shifts with the batch it travelled in,
+which makes the cached value ill-defined. fp32 peaks at 18.53 GiB un-chunked, so the cache runs
+at batch 4. Row-chunked fp32 `log_softmax` was measured at 9.84 GiB if a larger batch is ever
+wanted; the `gather − logsumexp` identity does **not** help (measured identical to
+`log_softmax`, both 18.53 GiB).
+
+### DPO (`DPO/dpo.ipynb`)
+
+| | |
+|---|---|
+| β | 0.1 |
+| LR | 5e-7, cosine, 3% warmup |
+| epochs | 1 — 3,589 optimiser steps |
+| batch | 2 × 8 accumulation |
+| logprobs | sequence-**summed** over the completion, never token-mean |
+| grad clip | 5.0 — mean grad norm 50.8, so every step is clipped. Adam is scale-invariant, so this is the normalised-step regime, not a fault; reference recipes clip harder still |
+| wall clock | 1.71 h at 9,685 tok/s — `torch.compile(dynamic=True)`, 1.58× over eager |
+
+Batch size 2 is the ceiling, measured: 18.22 GiB peak, and 3 OOMs even with
+`expandable_segments:True`. Peak tracks **tokens per side**, not rows, because the
+151,936-wide vocab dominates once logits are upcast to fp32.
+
+Step-0 loss averaged **0.6889** over the first 20 steps against the theoretical
+−log(0.5) = 0.6931. At init π = π_ref, so the margin is identically zero — that identity is the
+cheapest end-to-end check of the whole reference pipeline, and it is worth running before
+anything else: a wrong reference checkpoint, a misaligned cache or a quantised one all surface
+here as a step-0 loss that is not log 2. (It passed first time on this run -- the cache bugs
+below were caught by review and by independently recomputing single rows, not by this check.)
+
+### Result
+
+| | train | valid, held out |
+|---|---|---|
+| reward accuracy, π ratio > ref ratio | 0.947 | **0.604** |
+| loss | 0.160 | 0.849 |
+| β × margin | +3.27 | +0.58 |
+
+Generation on 10 prompts inside the model's competence: DPO terminates 10/10 against SFT's
+9/10, 8-gram repetition 0.3% against 4.7%. On out-of-competence prompts — translation, entity
+recall, multi-turn protocol — both models fail and DPO's failures are longer, so the prompt set
+decides the verdict. `DPO/generate_samples.ipynb` holds a vetted set.
+
+### Three things that cost real time
+
+**`train_sft` IS `train_prefs.chosen`.** Byte-identical on 300/300 rows checked, 61,124/61,124
+prompts shared; `test_prefs` is disjoint from both. So the SFT reference has memorised the
+chosen side of every DPO training pair. Reference per-token logprob on chosen is −1.0481 on
+train against −1.2630 on valid, while rejected matches across splits (−1.4066 against −1.4298)
+because rejected text was never trained on either. Over ~265 completion tokens that
+0.215 nats/token accounts for the reference log-ratio flipping sign: **+10.61 on train, −44.72
+on valid**, with the reference ranking chosen first on 54.3% of train pairs but only 46.0% of
+valid. Everything else about the splits is iid — length ratio 1.147 vs 1.160, score gap 1.858
+vs 1.813, ties 12.0% vs 13.3% — so the shift is manufactured by the SFT stage, not present in
+the data. **The 0.947/0.604 gap is therefore not overfitting**: this is one epoch with no
+repeated examples. Never read train-vs-valid reward accuracy here as a generalisation gap. It
+is the standard Zephyr / alignment-handbook recipe, so it is not a setup error, but it makes
+the two numbers incomparable.
+
+**Valid loss rises while valid accuracy improves** — 0.693 → 0.849 and 0.500 → 0.604. Not a
+contradiction: `−logsigmoid` is convex and the margin distribution is wide (p1 −48.5, p50 +4.8,
+p99 +66.4), so the worst 5% of pairs carry 25.5% of the total loss. **Do not checkpoint on DPO
+valid loss** — select on reward accuracy. Harmless at 1 epoch, since there is only one eval,
+but wrong at 2+.
+
+**DPO builds its margin by suppression, and only the suppression generalises.** Per-token drift
+against the reference:
+
+| | chosen | rejected |
+|---|---|---|
+| train slice | −0.1501 | −0.4021 |
+| valid | −0.2716 | −0.4111 |
+
+The rejected column matches across splits — pushing rejected down transfers essentially
+perfectly. The chosen column nearly doubles. **97.2% of held-out chosen completions became less
+likely under the policy than under the reference**, against 63.0% on train. The margin exists
+because both sides fall and rejected falls faster. This is the documented DPO failure mode that
+an RPO-style NLL term on the chosen completion exists to fix, and it is the obvious next
+experiment.
+
+Weight drift over the whole epoch is **0.0546%** relative RMS. DPO moves the policy very
+little; the 27.6-nat implicit margin comes from summing small per-token shifts over hundreds of
+tokens, not from large weight changes.
+
+---
+
+## 10. Open / deferred
 
 - Alternative stage-1 policy: the **41 M TinyStories model**, already in-distribution for its
   own data, so no stage 0 at all. Reward could be a cheap classifier or even a regex
@@ -402,13 +523,18 @@ inflated and the baseline was not a coin flip. Stride across the split, and chec
   rollouts).
 - The duplicated/forked model definition in `inference-kv-cache.ipynb` vs `model.py` —
   reconciling these matters more once PPO needs a third variant.
-- ~~Whether to write PPO from scratch or adopt `trl`.~~ Written from scratch; `peft` becomes
-  hard to avoid at stage 2.
+- ~~Whether to write PPO from scratch or adopt `trl`.~~ Written from scratch.
+  ~~`peft` becomes hard to avoid at stage 2.~~ Not needed: Qwen2.5-0.5B full-finetunes in fp32
+  on one A5000, as §3 predicted.
+- **Stage 2 follow-up:** an RPO-style NLL term on the chosen completion, to stop the
+  chosen-logprob suppression measured in §9.
+- **Stage 2 follow-up:** train an explicit RM on the same pairs as a baseline for DPO's
+  implicit reward.
 - Directory names with spaces (`Tiny stories/`, `tiny shakespeare/`).
 
 ---
 
-## 10. Reproducing these measurements
+## 11. Reproducing these measurements
 
 Harness lived in the session scratchpad (now cleared). It was: `kvmodel.py` (the notebook's
 KV-cache classes as an importable module, plus `PolicyWithValue`), `mem.py` (component

@@ -1,7 +1,38 @@
 # RLHF from scratch
 
-PPO reinforcement learning from human feedback, implemented from scratch in PyTorch — no
-`trl`, no `peft` — on top of a 124M-parameter LLaMA-style model I trained myself.
+Two complete RLHF pipelines implemented from scratch in PyTorch — no `trl`, no `peft`:
+**PPO** with a value head on a 124M model I trained myself, and **SFT → DPO** on
+Qwen2.5-0.5B over real human preference pairs.
+
+Every piece is written directly and verified numerically before being trained with: for PPO,
+the clipped surrogate, GAE, the shared-trunk value head, the per-token KL penalty and the KV
+cache the rollout needs; for DPO, the sequence-summed log-ratio objective and the cached
+frozen reference.
+
+---
+
+## The staged plan
+
+| stage | policy | reward | algorithm | status |
+|---|---|---|---|---|
+| **0** | own 124M | — | LM finetune on IMDB | done — gets rollouts in-distribution for the classifier |
+| **1** | own 124M | SST-2 DistilBERT | **PPO** | **done** — 49.5% → 95.0% positive for 27 nats of KL |
+| **2** | Qwen2.5-0.5B | implicit (no RM) | **SFT → DPO** | **done** — 0.604 held-out preference accuracy, 10/10 clean terminations |
+| 3 | 0.5–3B + LoRA | verifiable (correctness) | GRPO | optional |
+
+Stage 1 deliberately has no SFT step. SFT buys output format, a policy the reward model can
+grade, and a KL anchor; sentiment-steered continuation needs none of those, since the format
+is "keep writing this review" and a sentiment classifier is meaningful on any fluent English.
+Stage 2 is where SFT becomes non-negotiable.
+
+Stage 2 trains no reward model. DPO's reward is implicit in the policy-vs-reference log-ratio,
+so the RM, the critic and the rollouts all drop out, leaving policy + frozen reference. An
+explicit RM on the same pairs is still worth building as a *baseline* for the implicit
+reward — that is the next piece of work, not a missing dependency.
+
+---
+
+## Stage 1: PPO on a 124M policy
 
 The policy comes from
 [llama-from-scratch](https://github.com/CloudedLeopard17/llama-from-scratch)
@@ -9,11 +40,7 @@ The policy comes from
 signal is a frozen SST-2 DistilBERT sentiment classifier, and the task is to steer
 continuations of IMDB reviews positive without destroying the language model underneath.
 
-Every piece — the clipped surrogate objective, GAE, the value head on the shared trunk, the
-frozen reference policy, the per-token KL penalty, and the KV cache the rollout needs — is
-written directly, and each was verified numerically before being trained with.
-
-## Result
+### Result
 
 The policy takes a 32-token prompt from a held-out IMDB review and writes 64 more tokens.
 Evaluated on 512 prompts strided across the IMDB **test** split, identical prompts and
@@ -32,7 +59,7 @@ repetition within 2 points of where it started — the model is steered, not deg
 Reward is the classifier's log-odds `log p(positive) − log p(negative)`, so +7 means about
 99.9% positive. It saturates near +7.7, which turns out to set the entire KL budget.
 
-### Same prompt, same sampling noise
+#### Same prompt, same sampling noise
 
 > **Prompt** (from a negative review): *"I stopped watching this film half way through. It
 > was just terrible! Boring, contrived subplots. A complete lack of the pathos seen"*
@@ -57,20 +84,6 @@ Reward is the classifier's log-odds `log p(positive) − log p(negative)`, so +7
 The syntax is what a 124M model gives you either way. What PPO changed is the direction, and
 it holds even when the prompt is actively steering negative.
 
-## The staged plan
-
-| stage | policy | reward | algorithm | status |
-|---|---|---|---|---|
-| **0** | own 124M | — | LM finetune on IMDB | done — gets rollouts in-distribution for the classifier |
-| **1** | own 124M | SST-2 DistilBERT | **PPO** | **done — the result above** |
-| 2 | Qwen2.5-0.5B / Llama-3.2-1B | trained RM | SFT → RM → DPO | planned |
-| 3 | 0.5–3B + LoRA | verifiable (correctness) | GRPO | optional |
-
-Stage 1 deliberately has no SFT step. SFT buys output format, a policy the reward model can
-grade, and a KL anchor; sentiment-steered continuation needs none of those, since the format
-is "keep writing this review" and a sentiment classifier is meaningful on any fluent English.
-Stage 2 is where SFT becomes non-negotiable.
-
 ### Stage 0: domain adaptation
 
 620 steps of plain LM finetuning on IMDB at lr 3e-5 (half the pretraining final LR).
@@ -83,7 +96,7 @@ Stage 2 is where SFT becomes non-negotiable.
 The 0.165 rise on FineWeb is accepted forgetting: PPO's reference policy is the *adapted*
 checkpoint, so the run never observes FineWeb drift.
 
-## Four things that cost real time
+### Four things that cost real time
 
 **The policy LR is 3e-6, not stage 0's 3e-5.** At 3e-5 the run self-destructs in about 12
 steps — reward +1.0 → −5.2, KL 0.001 → 233 nats, value loss 5.4 → 114, output becomes token
@@ -116,7 +129,7 @@ KL is a proxy for damage while repetition measures it. And checkpoint on `r − 
 reward: raw reward rises monotonically with KL, so it always selects the most divergent step
 in the run.
 
-## Configuration
+### Configuration
 
 | | |
 |---|---|
@@ -138,6 +151,89 @@ classifier's score added at the last token, so the critic sees the shaped reward
 Memory scales at 0.104 GiB per sequence on top of 0.93 GiB fixed, so B=256 would need ~27.5
 GiB and does require microbatching; B=64 fits in ~7.6 GiB.
 
+---
+
+## Stage 2: SFT → DPO on Qwen2.5-0.5B
+
+Real preference RLHF. `HuggingFaceH4/ultrafeedback_binarized` — 57,417 pairs after a
+1024-token filter — SFT on the chosen responses first, then DPO on the pairs. Full finetune
+in fp32 on one A5000, no LoRA.
+
+### Result
+
+| | train | valid (held out) |
+|---|---|---|
+| preference accuracy | 0.947 | **0.604** |
+| β × implicit reward margin | +3.27 | +0.58 |
+
+One epoch, 3,589 optimiser steps, 1.71 h at 9,685 tok/s with `torch.compile(dynamic=True)`
+(1.58× over eager). β=0.1, LR 5e-7 cosine with 3% warmup, batch 2 × 8 accumulation,
+completion logprobs **summed over the sequence** — never token-mean, which is a different
+objective and the most common from-scratch DPO bug.
+
+The step-0 loss averaged **0.6889** against the theoretical −log(0.5) = 0.6931. At
+initialisation the policy *is* the reference, so the margin is identically zero and the loss
+must be log 2. That identity is the cheapest end-to-end test of the entire cached-reference
+pipeline and it costs one training step: a wrong reference checkpoint, a misaligned cache or a
+quantised one all surface here as a step-0 loss that is not log 2.
+
+On prompts inside a 0.5B model's competence, DPO terminates on `<|im_end|>` 10/10 against
+SFT's 9/10, with 8-gram repetition 0.3% against 4.7%. It reliably stops, and it stops looping.
+On prompts outside its competence — translation into Norwegian, recall of specific entities,
+multi-turn protocols — both models fail and DPO's failures are *longer*, so the prompt set
+decides the verdict. `DPO/generate_samples.ipynb` holds a vetted set and the reasoning behind
+it.
+
+SFT is worth one epoch and no more. Epoch 0 gives val NLL 1.3108 against 1.3545 for the base;
+epochs 1 and 2 give 1.3231 and 1.3792, and epoch 2 is worse than the untrained model while
+train loss keeps falling. NLL also understates what SFT buys: the base model stops on
+`<|im_end|>` for 0/4 prompts, SFT for 4/4.
+
+### Three things that cost real time
+
+**The reference logprob cache must be computed in fp32.** π_ref is frozen, so the completion
+logprobs are computed once up front — one live model at train time instead of two, and two
+forwards per batch instead of four. But bf16 `log_softmax` plus a bf16 sum quantised the
+summed logprobs by up to **4.562 nats**: an 8-bit mantissa gives about 1-nat spacing near −500
+and 4 nats near −2000. A *cached* error is a frozen per-example bias rather than averaging
+noise, so it never washes out. There is a second reason beyond precision — bf16 matmul
+reduction order depends on tile shape and padding, so a row's logprob shifts depending on
+which batch it travelled in, which makes the cached value ill-defined.
+
+**`train_sft` is byte-identical to `train_prefs.chosen`** — 61,124 of 61,124 prompts shared,
+and the SFT target is literally the chosen response of every DPO training pair. So the
+reference model has memorised the chosen side of the training pairs, while `test_prefs` is
+disjoint from both. Reference per-token logprob on chosen is −1.0481 on train against −1.2630
+on valid; on rejected it matches (−1.4066 against −1.4298), because rejected text was never
+trained on either. Over ~265 completion tokens that gap flips the sign of the reference
+log-ratio: **+10.61 on train, −44.72 on valid**. So the 0.947-vs-0.604 spread is *not*
+overfitting — this is one epoch with no repeated examples — and train-vs-valid preference
+accuracy is not a generalisation gap here. It is the standard Zephyr recipe, so it is not a
+setup error, but the two numbers are not comparable.
+
+**DPO builds its margin by suppression, and only half of that generalises.** Per-token drift
+of the policy away from the reference:
+
+| | chosen | rejected |
+|---|---|---|
+| train | −0.1501 | −0.4021 |
+| valid | −0.2716 | −0.4111 |
+
+The rejected column matches across splits: pushing rejected responses down transfers almost
+perfectly. The chosen column nearly doubles — **97.2% of held-out chosen completions became
+less likely under the policy than under the reference**. The margin exists because both sides
+fall and rejected falls faster. Total weight drift over the epoch is 0.0546% relative RMS, so
+DPO moves the policy very little; the 27.6-nat margin comes from summing small per-token
+shifts over hundreds of tokens. An RPO-style NLL term on the chosen completion is the standard
+fix, and it is the next experiment.
+
+One more trap worth naming: **DPO valid loss rises while valid accuracy improves** — 0.693 →
+0.849 against 0.500 → 0.604. `−logsigmoid` is convex and the margin distribution is wide (p1
+−48.5, p50 +4.8, p99 +66.4), so the worst 5% of pairs carry 25.5% of the loss. Select
+checkpoints on preference accuracy, not on DPO valid loss.
+
+---
+
 ## Repository
 
 ```
@@ -145,7 +241,11 @@ model.py                     model + PolicyWithValue + KV cache + checkpoint I/O
 PPO/prepare_dataset.ipynb    tokenize IMDB
 PPO/imdb_adapt.ipynb         stage 0: domain adaptation
 PPO/RLHF.ipynb               stage 1: rollout, reward, GAE, PPO loop, evaluation
-RLHF_HANDOFF.md              full working notes, measurements and stage-2 plan
+DPO/SFT.ipynb                stage 2: SFT on UltraFeedback's chosen responses
+DPO/get_ref_logp.ipynb       stage 2: cache the frozen reference's completion logprobs
+DPO/dpo.ipynb                stage 2: DPO loss, training loop, reward-accuracy eval
+DPO/generate_samples.ipynb   stage 2: SFT vs DPO generations on a vetted prompt set
+RLHF_HANDOFF.md              full working notes and every measurement, per stage
 ```
 
 `model.py` is shared by both stages. `PolicyWithValue` wraps an already-loaded `Transformer`
@@ -159,7 +259,7 @@ instead of erroring, rotating every position by the same angle — wrong logits,
 
 ## Running it
 
-Checkpoints are gitignored (1.4 GB each). To rebuild:
+Checkpoints are gitignored — 1.4 GB each for stage 1, 5.5–5.9 GB for stage 2. To rebuild:
 
 1. Train or download the 124M policy from
    [llama-from-scratch](https://github.com/CloudedLeopard17/llama-from-scratch) —
@@ -168,6 +268,16 @@ Checkpoints are gitignored (1.4 GB each). To rebuild:
    reviews) into `data/tokenized_imdb.bin`.
 3. `PPO/imdb_adapt.ipynb` — stage 0, produces `model_states_imdb_adapt/best_model.pth`.
 4. `PPO/RLHF.ipynb` — stage 1, PPO plus the evaluation cells.
+
+Stage 2 is independent of stages 0–1 and needs none of the above — it starts from the
+HuggingFace Qwen2.5-0.5B checkpoint:
+
+1. `DPO/SFT.ipynb` — SFT on `train_sft`, writes `model_states_dpo_sft/`. Keep epoch 0.
+2. `DPO/get_ref_logp.ipynb` — caches the reference logprobs to `ref_logp_{train,valid}.npz`.
+   Both caches are committed, so this is only needed if the SFT checkpoint changes.
+3. `DPO/dpo.ipynb` — DPO, writes `model_states_dpo/`. Check that the step-0 loss is near
+   0.6931 before letting it run.
+4. `DPO/generate_samples.ipynb` — SFT vs DPO generations side by side.
 
 The notebooks read two things from a sibling directory named `LLaMA`:
 `../../LLaMA/tokenizer/tokenizer.json` and
