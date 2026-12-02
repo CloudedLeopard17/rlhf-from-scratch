@@ -521,7 +521,8 @@ out of five.
 
 **What this does and does not explain.** It makes train and valid DPO *loss* incomparable,
 since the reference sits somewhere different on each split, and it changes the policy's
-starting position. It does **not** explain the 0.947/0.604 accuracy spread. Accuracy tests
+starting position. It does **not** explain the 0.947/0.604 accuracy spread *through the
+log-ratio level*. Accuracy tests
 `pi_log_ratio > ref_log_ratio`, and the reference log-ratio appears on both sides and cancels:
 
 ```
@@ -538,13 +539,84 @@ drift) = −0.018 on train, the most-confident reference quartile shows the *lar
 (−0.3070), and in the matched reference band [−1.30, −0.90) chosen drift is −0.0448 on train
 against −0.2105 held out, so the gap survives confidence matching.
 
-Most of the 0.947/0.604 spread is therefore ordinary generalisation. 0.947 grades the finished
-policy on rows it had already trained on — one epoch means each row was seen once *during*
-training, but the measurement happened *after*, in-sample, so "one epoch" is not a defence
-against it. 0.604 is held out. `test_prefs` is also a different split, so distribution shift is
-confounded with the in-sample advantage. **A slice of `train_prefs` withheld from DPO training
-is the measurement that separates them, and it has not been run.** The leakage itself is the
-standard Zephyr / alignment-handbook recipe, so it is not a setup error.
+**It does explain the spread, but through the dynamics.** A withheld-slice baseline settled
+it, run 2026-12-02: `dpo.ipynb` replicated exactly, seeded 1234, with 2,000 of 57,417
+`train_prefs` rows excluded from DPO training, 3,464 optimiser steps, 1.66 h on one A5000.
+Step-0 check passed (step 1 loss 0.6936 against log 2 = 0.6931).
+
+| | withheld `train_prefs` (n=2000) | `test_prefs` (n=1884) |
+|---|---|---|
+| accuracy | **0.8995** | **0.6131** |
+| loss | 0.2605 | 0.8613 |
+| β·margin | +2.8163 | +0.5915 |
+| per-token drift chosen | −0.1707 | −0.2868 |
+| per-token drift rejected | −0.4322 | −0.4248 |
+| frac chosen logp down | 0.7015 | 0.9761 |
+| ref per-token chosen | −1.0568 | −1.2630 |
+
+`test_prefs` reproduces the original held-out accuracy (0.6131 against 0.6040) despite the
+unreproducible shuffle order, so the two runs are comparable. The spread decomposes as:
+
+| component | size | share |
+|---|---|---|
+| DPO in-sample memorisation | +0.0475 | 14% |
+| `train_prefs` vs `test_prefs` split effect | +0.2864 | 86% |
+
+So the in-sample reading above was wrong: withholding rows from DPO recovers almost nothing.
+It is still true that one epoch is no defence against an in-sample reading — each row was seen
+once *during* training but 0.947 was measured *after*, so the grade is in-sample regardless —
+that effect is simply much smaller than the spread it was invoked to explain.
+
+**And the split effect is not distribution shift.** The two splits are indistinguishable on
+every observable measured — score_chosen 7.825 against 7.846, score_rejected 5.954 against
+6.029, identical score-gap deciles (0/1/5), chosen chars 1295 against 1334, rejected chars
+1120 against 1129, prompt chars 660 against 629, completion tokens 266/233 against 271/234,
+and zero `prompt_id` overlap. What differs is SFT exposure, and only that:
+
+| | chosen completion present in `train_sft` |
+|---|---|
+| `train_prefs` | 4000 / 4000 sampled (100%) |
+| `test_prefs` | 63 / 2000 (3.2%) |
+
+**Holding a row out of DPO does not hold it out of SFT.** The DPO policy is initialised from
+the SFT checkpoint, which trained on the chosen completion of *every* `train_prefs` row,
+withheld ones included — hence ref per-token chosen −1.0568 on the withheld slice, matching
+the full train figure of −1.0481, against −1.2630 on `test_prefs`, while the rejected side
+matches to 0.03.
+
+Matching on that familiarity does not close the gap. Nearest-neighbour matching on reference
+per-token chosen logp, 1,985 of 2,000 withheld rows matched to within 0.02 nats (matched means
+both −1.0375):
+
+| | withheld | matched `test_prefs` |
+|---|---|---|
+| accuracy | 0.9008 | 0.6484 |
+| drift chosen | −0.1672 | −0.3487 |
+| drift rejected | −0.4336 | −0.4092 |
+
+Reweighting `test_prefs` to the withheld slice's familiarity profile gives 0.6404 against
+0.6131 raw. The gap holds in every length bucket and *widens* with length — 0.849 against
+0.725 under 100 chosen tokens, 0.963 against 0.504 over 500.
+
+That matching the observable *level* fails to reproduce the effect is expected: a `test_prefs`
+row at −1.04 sits there because the text is intrinsically predictable, while a withheld row at
+−1.04 may sit there because SFT memorised it. Equal confidence, different cause. The effect is
+in the *dynamics* — a memorised chosen completion resists the chosen-side decline, drift
+−0.17 against −0.35 and frac down 0.70 against 0.98 — not in the level, which is why the
+cancellation algebra above is sound and the conclusion it was used to deny is nonetheless
+true.
+
+So the 0.947/0.604 spread is stage-1 contamination of a stage-2 held-out metric. The original
+claim that the split leakage explains it was right in its conclusion and wrong in its
+mechanism; the retraction of the log-ratio-level mechanism stands.
+
+**What this means for any further DPO work here.** A withheld `train_prefs` slice is **not** a
+valid held-out set for this pipeline, so `test_prefs` is the only clean one short of
+retraining SFT — report held-out metrics there. Whether SFT memorisation accounts for the
+whole remaining 86% needs an SFT rerun withholding the same 2,000 rows, giving a reference
+blind to them; that is ~1 GPU-hour of SFT plus 1.7 h of DPO and has not been done. Artefacts
+from the baseline run are outside this repo, in `../RLHF-notes/data/withheld/`. The leakage
+itself is the standard Zephyr / alignment-handbook recipe, so it is not a setup error.
 
 **Valid loss rises while valid accuracy improves** — 0.693 → 0.849 and 0.500 → 0.604. Not a
 contradiction: `−logsigmoid` is convex and the margin distribution is wide (p1 −48.5, p50 +4.8,
