@@ -161,7 +161,7 @@ in fp32 on one A5000, no LoRA.
 
 ### Result
 
-| | train | valid (held out) |
+| | train (in-sample) | valid (held out) |
 |---|---|---|
 | preference accuracy | 0.947 | **0.604** |
 | β × implicit reward margin | +3.27 | +0.58 |
@@ -205,11 +205,38 @@ and the SFT target is literally the chosen response of every DPO training pair. 
 reference model has memorised the chosen side of the training pairs, while `test_prefs` is
 disjoint from both. Reference per-token logprob on chosen is −1.0481 on train against −1.2630
 on valid; on rejected it matches (−1.4066 against −1.4298), because rejected text was never
-trained on either. Over ~265 completion tokens that gap flips the sign of the reference
-log-ratio: **+10.61 on train, −44.72 on valid**. So the 0.947-vs-0.604 spread is *not*
-overfitting — this is one epoch with no repeated examples — and train-vs-valid preference
-accuracy is not a generalisation gap here. It is the standard Zephyr recipe, so it is not a
-setup error, but the two numbers are not comparable.
+trained on either.
+
+That inflation changes the sign of the *summed* reference log-ratio, **+10.61 on train against
+−44.72 on valid**, and the cause splits exactly. Writing `pt` for a row's per-token mean
+logprob, `ref_log_ratio = n_c·(pt_c − pt_r) + (n_c − n_r)·pt_r` — a quality term and a length
+term, holding per row to 1e-6:
+
+| | train | valid |
+|---|---|---|
+| quality `n_c·(pt_c − pt_r)` | +80.39 | +31.02 |
+| length `(n_c − n_r)·pt_r` | −69.78 | −75.74 |
+| reference log-ratio | **+10.61** | **−44.72** |
+
+The length term barely moves; the quality term loses 49.4 nats, which is the leakage
+arithmetic closing — chosen inflated 0.2149 nats/token against rejected's 0.0232, a net
+advantage shift of 0.1917 over ~265 completion tokens. **The positive sign on train is
+manufactured by SFT.** Without the leakage train would look like valid, where the length
+penalty wins: chosen completions run 34 tokens longer and `corr(ratio, n_c − n_r)` is −0.741,
+so when the preferred answer is the longer one the reference ranks it *below* the rejected one
+four times out of five. Two cautions on the sign — it is the residual of two near-cancelling
+~75-nat terms, and the means are tail-dominated (medians are only +9.30 and −9.16).
+
+**What this does and does not explain.** It makes train and valid DPO *loss* incomparable,
+because the reference sits somewhere different on each split. It does **not** explain the
+0.947-vs-0.604 accuracy spread. Accuracy tests `pi_log_ratio > ref_log_ratio`, where the
+reference log-ratio appears on both sides and cancels, leaving `drift_c·n_c − drift_r·n_r > 0`
+— how far the policy *moved*, not where the reference *sat*. Most of that spread is ordinary
+generalisation: 0.947 grades the finished policy on rows it had already trained on, 0.604 is
+held out. `test_prefs` is also a different split, so distribution shift is confounded with the
+in-sample advantage; a slice of `train_prefs` withheld from DPO would separate them and has
+not been run. The leakage is the standard Zephyr / alignment-handbook recipe, so it is not a
+setup error.
 
 **DPO builds its margin by suppression, and only half of that generalises.** Per-token drift
 of the policy away from the reference:
