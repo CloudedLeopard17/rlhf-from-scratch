@@ -33,6 +33,7 @@ Published: [github.com/CloudedLeopard17/llama-from-scratch](https://github.com/C
 | **0** | own 124 M | — | LM finetune on IMDB text | get rollouts in-distribution for the classifier |
 | **1** ✅ | own 124 M | SST-2 DistilBERT | **PPO** | done 2026-11-11: 50% → 97% positive, section 8 |
 | **2** ✅ | Qwen2.5-0.5B | implicit (no RM) | SFT → **DPO** | done 2026-11-30: section 9 |
+| **2b** ✅ | Qwen2.5-0.5B | **explicit** Bradley-Terry RM | reward modelling | done 2026-12-04: section 9b |
 | 3 (optional) | 0.5–3 B + LoRA | verifiable (correctness) | GRPO | no RM, no critic; GSM8K |
 
 **Stage 1 deliberately has no SFT step.** SFT buys output format, a policy the RM can grade,
@@ -43,8 +44,10 @@ this reason. Stage 2 is where SFT becomes non-negotiable.
 
 **Stage 2 shipped without a reward model.** The row above originally read `SFT → RM → DPO`,
 which contradicted §3: DPO's reward is implicit in the policy-vs-reference log-ratio, so no RM
-is trained and none is needed. An explicit RM on the same pairs is still worth building as a
-*baseline* for the implicit reward's 0.604 held-out accuracy (§9), but it is not a dependency.
+is trained and none is needed. An explicit RM on the same pairs was still worth building as a
+*baseline* for the implicit reward's 0.604 held-out accuracy (§9), and §9b now reports it: it
+beats the implicit reward by 0.12 raw and by nothing once length is controlled. Still not a
+dependency — a measured baseline.
 
 Datasets for stage 2: `HuggingFaceH4/ultrafeedback_binarized` (~62k pairs, the DPO standard),
 `Anthropic/hh-rlhf` (161k, the original), `stanfordnlp/SHP`. SFT: `HuggingFaceTB/smoltalk`,
@@ -645,6 +648,126 @@ tokens, not from large weight changes.
 
 ---
 
+## 9b. Stage 2b result (explicit reward model, complete 2026-12-04)
+
+Scalar Bradley-Terry head on Qwen2.5-0.5B's last non-pad hidden state, `bias=False`, init
+`std=1e-3`. Same 57,417 filtered pairs, `test_prefs` held out. Body lr 1e-5, head lr 1e-4 in a
+separate param group, wd 0.1 / 0, betas (0.9, 0.95), clip 5.0, one epoch, bf16 autocast over
+fp32 masters, gradient checkpointing, `torch.compile(dynamic=True)`.
+
+Two arms, one line apart: body from stage 2's `sft_policy.pth` (**RM-sft**) or raw pretrained
+Qwen (**RM-base**). 1,723 steps, 55 min, 17,533 tok/s.
+
+### Result
+
+| model | held out | `train_prefs` | gap |
+|---|---|---|---|
+| **RM-base** | **0.7351** | 0.8259 | +0.090 |
+| RM-sft | 0.7309 | **0.9246** | +0.198 |
+| best DPO arm (implicit) | 0.6146 | — | — |
+
+Ties are 251/1,884 = 0.1332, so the ceiling is 0.9334; both arms score 0.506–0.510 on the tie
+subset, within 1 SE of chance, so the ceiling is measured rather than assumed. Resolvable-pair
+accuracy 0.7716 / 0.7600. Paired McNemar beats all ten DPO arms, worst p = 5.7e-18.
+
+### The SFT initialisation is the contamination (and buys nothing)
+
+`train_sft` IS `train_prefs.chosen` (§9), so RM-sft's body arrives pre-fitted to the chosen half
+of its own RM training set and to nothing on the test side. Scoring each finished checkpoint on
+1,884 random `train_prefs` pairs (A) and the 1,884 `test_prefs` pairs (B), same indices for both
+arms:
+
+| | RM-sft − RM-base | discordant | p |
+|---|---|---|---|
+| set A | **+0.0987** | 226/40 | 1.1e-32 |
+| set B | −0.0096 | 147/165 | **0.336** |
+
+**DiD +0.1083, SE 0.0128, p = 2.2e-17.** Identical held out, hugely different in-sample. Use the
+base initialisation: same accuracy, no contaminated train metric, and (below) a fittable debias.
+
+A prequential version agrees in sign and is smaller: in a one-epoch run the running train
+accuracy scores each batch *before* learning it, and pair-weighted gives gaps of +0.042 (RM-sft)
+against +0.007 (RM-base). The DiD is larger because it also captures the SFT body making those
+pairs easier to memorise.
+
+### Length bias: the headline is mostly length
+
+| | acc | chosen longer | rejected longer | r(margin, Δlen) |
+|---|---|---|---|---|
+| RM-base | 0.7362 | 0.8011 | 0.6634 | **+0.246** |
+| best DPO arm | 0.6146 | 0.4933 | 0.7744 | **−0.442** |
+
+Every DPO arm is anti-correlated with length and below chance where chosen is longer — the
+chosen-logprob suppression of §9 read as a ranker, since the implicit reward sums per-token
+log-ratios and the decline accumulates with length. The RM is biased the opposite way, and
+UltraFeedback's chosen side is longer 55.5% of the time. Stratifying:
+
+| subset | n | RM-base | best DPO | diff | p |
+|---|---|---|---|---|---|
+| all | 1,884 | 0.7362 | 0.6146 | +0.1215 | 5.7e-18 |
+| \|Δlen\| < 50 | 640 | 0.7000 | 0.6594 | +0.0406 | 0.087 |
+| \|Δlen\| < 25 | 379 | 0.6702 | 0.6464 | +0.0237 | **0.47** |
+| rejected longer | 811 | 0.6634 | 0.7744 | −0.1110 | 4.5e-09 |
+
+Length-balancing removes only a fifth of the gap (+0.1215 → +0.0984); the |Δlen| strata are the
+honest cut.
+
+The bias measured without confound, on the 251 annotator-tie pairs where there is no correct
+answer: RM-base picks the longer completion 0.6508 of the time when chosen is longer and 0.3554
+when rejected is longer — a **+0.2954 ± 0.064 (z = 4.64)** length preference. Regressing margin
+on Δlen there gives **β = +0.00282 reward/token**, so ~**400 appended tokens ≡ one median true
+preference step** (median |margin| on resolvable pairs 1.113). Median chosen completion is 220
+tokens.
+
+Note the trap: *accuracy* on ties is 0.510 and looks reassuring. It is the average of 0.651 and
+0.355 and cancels exactly the effect being looked for. Report the signed preference between the
+two halves.
+
+**Post-hoc debiasing fails.** `r − β·len` with β fitted on `train_prefs` ties gives +0.00110,
+against +0.00340 to actually zero the held-out tie preference — 3× off for RM-base, 11× for
+RM-sft, because memorisation suppresses the in-sample slope. An oracle β zeroes the preference
+but costs accuracy 0.7362 → 0.7049 **and** length-balanced accuracy 0.7323 → 0.7131, so the
+linear term carries signal as well as bias. Training data P(chosen longer) is only 0.5476 and is
+0.4662 on tied pairs — the opposite direction — so the model amplified a weak cue rather than
+inheriting it. That is shortcut learning; stratified reweighting needs weights of only 0.85–1.22
+and should be expected to do little. Next diagnostic is that reweighted arm, then an adversarial
+length head if it confirms.
+
+### Four things worth knowing before rerunning this
+
+**The head bias has exactly zero gradient.** Measured `|grad b| = 0.0e+00` against
+`|grad w| = 0.21`: the loss sees only `r_c − r_r`, so the bias cancels. `bias=False` is
+necessary, not tidiness. Reward is unidentified up to an additive shift — never report a mean
+reward. Scale is identified.
+
+**Head init decides the first step.** `1/sqrt(896)` gives step-0 loss 2.97, not log 2, because
+the scored hidden states have RMS 9.6 — `last_hidden_state` is post-RMSNorm but the norm has a
+learned weight of RMS 7.12. `std=0` gives exactly log 2 and zero gradient into the body
+(`dL/dh ∝ w`). Use 1e-4 to 1e-3 and assert step-0 ≈ log 2.
+
+**Gradient checkpointing is a silent no-op without `.train()`.** HF's guard is
+`self.gradient_checkpointing and self.training`, and `from_pretrained` returns the model in eval
+mode, so enabling it in `__init__` and forgetting the mode change costs nothing visible and all
+the memory. `use_reentrant=False` is required to compose with `torch.compile`.
+
+**A pair costs `n × (max L_c + max L_r)`, so pack on `max(L_c, L_r)`.** Both forwards are alive
+at once. Over all 57,417 pairs at a 32,768-token budget: sorting on the max gives 52.6 M padded
+tokens (14.7% waste) against 64.7 M for the sum and 98.3 M for plain shuffling — the sum is a
+trap because a bucket can hold (900, 100) and (100, 900) at equal sums and then both maxima are
+900. Within-pair ρ(L_c, L_r) is only 0.677. This also means batch size varies 1–64, so **eval
+must accumulate counts, not average batch means**, and the epoch average of any per-batch series
+needs pair weights — long pairs are *easier* here (0.783 at 2–21 pairs/batch against 0.724 at
+42–64), so equal batch weighting inflates train accuracy by ~0.011.
+
+### Measurement caveat
+
+Accuracies carry ~0.004 of bf16 batch-shape noise: rescoring the same 1,884 pairs eager at
+budget 65,536 instead of compiled at 32,768 moves RM-sft 0.7309 → 0.7266 (8 examples) and
+RM-base 0.7351 → 0.7362 (2 examples). Small against the +0.108 DiD; the same size as the
+RM-base-minus-RM-sft difference, which is consistent with that being nothing.
+
+---
+
 ## 10. Open / deferred
 
 - Alternative stage-1 policy: the **41 M TinyStories model**, already in-distribution for its
@@ -659,8 +782,16 @@ tokens, not from large weight changes.
   on one A5000, as §3 predicted.
 - **Stage 2 follow-up:** an RPO-style NLL term on the chosen completion, to stop the
   chosen-logprob suppression measured in §9.
-- **Stage 2 follow-up:** train an explicit RM on the same pairs as a baseline for DPO's
-  implicit reward.
+- ~~**Stage 2 follow-up:** train an explicit RM on the same pairs as a baseline for DPO's
+  implicit reward.~~ Done 2026-12-04, §9b. It wins by 0.12 raw and by nothing length-controlled.
+- **Stage 2b follow-up:** the length-reweighted RM arm, as a diagnostic — stratified weights of
+  0.85–1.22, discards no data, ~55 min. It separates imbalance from shortcut learning and
+  decides whether an adversarial length head is needed (§9b).
+- **Stage 2b follow-up:** hold out a slice of annotator-tie pairs permanently. It is the only
+  confound-free probe of the length bias, and §9b shows fitting anything on in-sample ties gives
+  an answer 3-11× wrong.
+- **Stage 2b open:** whether the RM's quality survives a length-controlled *generation* eval.
+  Pairwise accuracy cannot answer it.
 - Directory names with spaces (`Tiny stories/`, `tiny shakespeare/`).
 
 ---

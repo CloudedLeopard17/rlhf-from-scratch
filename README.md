@@ -18,6 +18,7 @@ frozen reference.
 | **0** | own 124M | — | LM finetune on IMDB | done — gets rollouts in-distribution for the classifier |
 | **1** | own 124M | SST-2 DistilBERT | **PPO** | **done** — 49.5% → 95.0% positive for 27 nats of KL |
 | **2** | Qwen2.5-0.5B | implicit (no RM) | **SFT → DPO** | **done** — 0.604 held-out preference accuracy, 10/10 clean terminations |
+| **2b** | Qwen2.5-0.5B | **explicit** Bradley-Terry RM | reward modelling | **done** — 0.735 held-out pairwise accuracy; the +0.12 over DPO's implicit reward is length-confounded |
 | 3 | 0.5–3B + LoRA | verifiable (correctness) | GRPO | optional |
 
 Stage 1 deliberately has no SFT step. SFT buys output format, a policy the reward model can
@@ -27,8 +28,9 @@ Stage 2 is where SFT becomes non-negotiable.
 
 Stage 2 trains no reward model. DPO's reward is implicit in the policy-vs-reference log-ratio,
 so the RM, the critic and the rollouts all drop out, leaving policy + frozen reference. An
-explicit RM on the same pairs is still worth building as a *baseline* for the implicit
-reward — that is the next piece of work, not a missing dependency.
+explicit RM on the same pairs was still worth building as a *baseline* for the implicit
+reward, and stage 2b does that. It wins by 0.12 on raw pairwise accuracy and by nothing at
+all once response length is controlled for — see below.
 
 ---
 
@@ -290,6 +292,83 @@ checkpoints on preference accuracy, not on DPO valid loss.
 
 ---
 
+## Stage 2b: an explicit reward model on the same pairs
+
+A scalar Bradley-Terry head on Qwen2.5-0.5B's last non-pad hidden state, `L = −logsigmoid(r_c − r_r)`,
+trained on the same 57,417 pairs. Two arms differing in one line: the body initialised from
+stage 2's SFT checkpoint (**RM-sft**) or left at raw pretrained Qwen (**RM-base**).
+
+### Result
+
+| model | held-out pairwise accuracy |
+|---|---|
+| **RM-base** | **0.7351** |
+| RM-sft | 0.7309 |
+| best DPO arm, implicit reward | 0.6146 |
+| mean of 10 DPO arms | 0.6051 (sd 0.0076) |
+
+1,723 steps, 55 min at 17,533 tok/s. Ties are 13.3% of held-out pairs and both arms score
+0.506–0.510 on them — within one SE of chance, so the 0.9334 accuracy ceiling that follows
+from annotator ties is real and measured, not assumed. Accuracy on resolvable pairs is 0.7716.
+
+**The +0.12 over DPO is mostly a length artefact.** The RM's reward correlates with response
+length at +0.25; every DPO arm correlates at −0.31 to −0.46 and scores *below chance* when the
+chosen response is the longer one. UltraFeedback's chosen responses are longer 55% of the time,
+so the two models' opposite biases decide the comparison:
+
+| subset | n | RM-base | best DPO arm | difference |
+|---|---|---|---|---|
+| all pairs | 1,884 | 0.7362 | 0.6146 | +0.122 (p = 6e-18) |
+| \|Δlen\| < 25 tokens | 379 | 0.6702 | 0.6464 | +0.024 (p = **0.47**) |
+| rejected longer | 811 | 0.6634 | 0.7744 | **−0.111** (p = 5e-09) |
+
+Away from length, at this scale, they are a coin flip. The mechanism on the DPO side is the
+chosen-logprob suppression already measured in stage 2: the implicit reward is a *sum* over
+tokens, so an average per-token decline accumulates with length and penalises long responses.
+
+**The SFT initialisation buys nothing and costs a contaminated metric.** The two arms are
+statistically indistinguishable held out (paired McNemar over 312 discordant examples,
+p = 0.336). But `train_sft` IS `train_prefs.chosen`, so RM-sft's body arrived pre-fitted to the
+chosen half of its own training set:
+
+| | `train_prefs` | held out | gap |
+|---|---|---|---|
+| RM-sft | **0.9246** | 0.7266 | +0.198 |
+| RM-base | 0.8259 | 0.7362 | +0.090 |
+
+Difference in differences **+0.108** (p = 2e-17). A reward-model accuracy read off `train_prefs`
+in this pipeline is ~20 points optimistic. Initialise the RM from the base model.
+
+**The RM has a measurable length bias and it is not fixable post hoc.** On the 251 pairs where
+annotators recorded no quality difference — so a length-blind model must sit at chance whichever
+side is longer — both arms prefer the longer response by ~0.29 in accuracy terms (z = 4.6).
+That prices out at +0.0028 reward per token, so **~400 appended tokens buy as much reward as one
+median true preference step**. Subtracting a fitted `β·len` does not fix it: β fitted on
+`train_prefs` is 3–11× too small because memorisation suppresses the slope, and even an oracle β
+costs 3 points of accuracy and 2 points of *length-balanced* accuracy, so the linear term carries
+real signal as well as bias. The training data's own length-label correlation is only 0.548, and
+on tied pairs it points the other way — the model amplified a weak cue rather than inheriting it,
+which is shortcut learning and needs a representation-level fix, not reweighting.
+
+Treat this RM as a measured baseline, not as something to optimise against. Anything downstream
+needs a length penalty and KL control regardless.
+
+### Two architecture details that are not cosmetic
+
+**The head must have `bias=False`.** The bias has *exactly* zero gradient under a
+Bradley-Terry loss — measured `|grad b| = 0.0e+00` against `|grad w| = 0.21` — because the loss
+sees only `r_c − r_r` and the bias cancels. Reward is unidentified up to an additive shift, so
+never report a mean reward; margins and accuracies only. The scale *is* identified.
+
+**Head init scale decides the first step.** `1/sqrt(hidden_size)` starts the run at a loss of
+2.97, not log 2, because the scored hidden states have RMS 9.6 rather than 1 — the final RMSNorm
+has a learned weight of RMS 7.12. `std=0` gives exactly log 2 and zero gradient into the body,
+since `dL/dh ∝ w`. Usable range is 1e-4 to 1e-3, and then the step-0 loss is log 2, which is the
+same end-to-end check stage 2 uses and catches a wrong checkpoint, a bad init and a pooling index
+on a pad token in one training step.
+
+---
+
 ## Repository
 
 ```
@@ -301,6 +380,8 @@ DPO/SFT.ipynb                stage 2: SFT on UltraFeedback's chosen responses
 DPO/get_ref_logp.ipynb       stage 2: cache the frozen reference's completion logprobs
 DPO/dpo.ipynb                stage 2: DPO loss, training loop, reward-accuracy eval
 DPO/generate_samples.ipynb   stage 2: SFT vs DPO generations on a vetted prompt set
+DPO/RewardModel.ipynb        stage 2b: Bradley-Terry reward model, SFT-initialised arm
+DPO/rm_base_train.py         stage 2b: the base-initialised arm (the one to use)
 RLHF_HANDOFF.md              full working notes and every measurement, per stage
 ```
 
