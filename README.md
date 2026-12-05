@@ -376,8 +376,32 @@ not of the reward model alone.**
 Which makes this RM safe as a best-of-n filter and still unproven as an optimisation target:
 best-of-n only reweights what the policy already emits, while PPO moves the support, and the
 tie-pair exploit lives in a direction this policy's sampling noise barely reaches. A length
-penalty and KL control still stand for any PPO run. One honest gap: the +1.74 is the RM scoring
-itself, and termination, repetition and length are proxies — the pairwise judge has not been run.
+penalty and KL control still stand for any PPO run.
+
+**The reward column above is decoration, and an independent judge confirms the result anyway.**
+Reward had to rise with n: best-of-32 selects `argmax RM(y)` and then reports `RM(y)`. A random
+scalar with the same within-prompt spread (sd 1.143) reproduces the entire curve — +1.997 at
+n=32 against the measured +1.744 — so a randomly initialised head would have looked just as
+good. The columns a random selector cannot fake are termination, repetition and length.
+
+So the completions were judged by `Qwen2.5-7B-Instruct`, reading verdict logprobs in both
+presentation orders, ties scored 0.5:
+
+| | win rate | SE | z vs 0.5 |
+|---|---|---|---|
+| null control (n=1 vs an independent n=1) | 0.4694 | 0.0230 | −1.33 |
+| **best-of-32 vs n=1** | **0.6694** | 0.0235 | **+7.22** |
+
+The null control is the load-bearing row — it shares the entire code path with the main
+comparison and its true value is exactly 0.5, so it measures the harness's floor rather than the
+completions. Best-of-32 wins 106 of 140 prompts, hard verdicts give 0.6982, and length-matching
+barely moves it (0.6571 at `|Δlen| < 50`). The judge disagreed with itself across the two
+orderings on 36% of prompts, which is why both orders are mandatory and not a precaution.
+
+Best of all, **`corr(judge score, RM margin) = +0.3335`** — split at the median margin, the judge
+win rate is 0.600 where the RM was barely confident and 0.750 where it was confident. The RM's
+scalar tracks quality that a 7B judge independently recognises, which is the one claim the
++1.744 could never have supported.
 
 ### Two architecture details that are not cosmetic
 
@@ -410,6 +434,7 @@ DPO/RewardModel.ipynb        stage 2b: Bradley-Terry reward model, SFT-initialis
 DPO/rm_base_train.py         stage 2b: the base-initialised arm (the one to use)
 DPO/bon_generate.py          stage 2b: best-of-n sampling from the SFT policy
 DPO/bon_score.py             stage 2b: score the pool, exact best-of-k order statistics
+DPO/bon_judge.py             stage 2b: pairwise judge with a null control, both orders
 RLHF_HANDOFF.md              full working notes and every measurement, per stage
 ```
 

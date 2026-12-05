@@ -863,8 +863,121 @@ Length is right-censored at the 400-token cap. Censoring compresses any preferen
 window raised too, since prompt + completion must fit.
 
 The reward gain is the RM's own opinion of itself, which is circular. Termination, repetition and
-length all move the right way, but none of them is quality. Whether the +2.11 corresponds to a
-real improvement needs the pairwise judge, which is not yet run.
+length all move the right way, but none of them is quality. **§9d settles this**: an independent
+judge puts best-of-32 ahead of n=1 at a 0.669 win rate (z = +7.2, null control 0.469), and the
+RM's margin predicts the judge's verdict at r = +0.33. The improvement is real; the +2.11 itself
+was still decoration, and §9d shows a random scalar reproduces that whole curve.
+
+---
+
+## 9d. Pairwise judge over the best-of-n outputs (2026-12-05)
+
+Closes 9c's circularity. 9c's +2.111 reward is RM-base scoring the output of argmax over
+RM-base, so it rises with n by construction; this section is the independent measurement.
+`DPO/bon_judge.py`, 560 forward passes, about four minutes.
+
+### First, how worthless the reward number was
+
+Before judging, the obvious check: compare 9c's curve to what a *random* scalar with the same
+within-prompt spread would produce. Within-prompt reward sd is 1.143, and `E[max of 32]` for a
+Gaussian is 2.07 sd.
+
+| n | measured | random-scalar null |
+|---|---|---|
+| 1 | −0.367 | −0.369 |
+| 8 | +1.141 | +1.258 |
+| 32 | **+1.744** | **+1.997** |
+
+A meaningless scalar reproduces the whole curve and at high n slightly exceeds it (the real
+reward distribution is left-skewed, probably the unterminated samples' −0.899 penalty forming a
+lower tail). So the reward column carries no evidence that the RM is good. A randomly initialised
+head would have produced a table that looks just as impressive. The columns a random selector
+*cannot* fake are termination (+12 points, since random selection is just sampling and leaves it
+unchanged by definition), repetition (2.6x) and length — those were the only real content in 9c.
+
+### The judge
+
+Qwen2.5-7B-Instruct, local, bf16, one forward pass per comparison. The verdict is read as
+logprobs over the next token after `"Verdict:"`, never generated, so each comparison costs one
+forward and yields a continuous margin rather than a label.
+
+Five deliberate choices. The first four are re-derived from the lost 2026-12 judge, whose only
+surviving trace was a note that it used tokens 362/425:
+
+1. **Three-way with soft ties.** The judge may answer C ("about equal"), scored 0.5. It used that
+   option seriously: mean `P(C) = 0.238`, argmax C on 22.3% of passes.
+2. **Verdict tokens asserted, not assumed.** `" A"/" B"/" C"` are 362/425/356 in Qwen's
+   tokenizer, checked at load. Llama-3.1 puts `" B"` at 426, so a hardcoded 425 reads a
+   near-zero logit and returns noise. These are the space-prefixed forms; bare `"A"` is 32,
+   which the model essentially never emits here.
+3. **Forward and reverse, averaged.** Necessary, not precautionary: the two orders disagree on
+   **36%** of prompts. One order only would have put about ±0.04 of presentation-order noise on
+   a 0.17 effect.
+4. **Length reported, not assumed away.**
+5. **A null control the old harness did not have.** Two independent n=1 draws from the same
+   policy, same code path. The true win rate is exactly 0.5, so it measures the harness's own
+   floor. Nothing else in the pipeline would catch a formatting bug that biased the main number.
+
+### Result
+
+| | win rate | SE | z vs 0.5 |
+|---|---|---|---|
+| null control (n=1 vs independent n=1) | 0.4694 | 0.0230 | −1.33 |
+| **best-of-32 vs n=1** | **0.6694** | 0.0235 | **+7.22** |
+| paired (main − null) | **+0.2000** | 0.0239 | **+8.36** |
+
+The null landing on 0.5 is the load-bearing line. Best-of-32 wins 106 of 140 prompts. Hard
+argmax verdicts instead of soft probabilities give 0.6982, so soft tie-scoring is not
+manufacturing the effect.
+
+**Length does not explain it.** `corr(judge score, dlen) = −0.0884` (z = −1.03, not significant),
+and length-matching barely moves the win rate: 0.6512 at `|dlen| < 100` (n=100), 0.6571 at
+`|dlen| < 50` (n=75), against 0.6694 overall. Compare 9b, where length-balancing erased a fifth
+of the RM's accuracy gap — here it erases nothing. A prediction made before the run, that the
+judge's own length preference would work against best-of-32 and make the win conservative, was
+not borne out: there is no measurable judge length bias on this data in either direction.
+
+### The number that actually answers "is this RM any good"
+
+**`corr(judge score, RM margin) = +0.3335`** (n = 135 prompts with a non-zero margin, SE 0.087).
+The RM's reward difference predicts the judge's verdict, monotonically:
+
+| RM margin | judge win rate |
+|---|---|
+| below median (< 2.08) | 0.6000 |
+| at or above median | 0.7503 |
+
+So the scalar carries real quality signal, not merely the coherence and termination signal that
+9c's non-circular columns established. This is the claim the +2.111 could never support.
+
+### Caveats
+
+Position bias came out at `P(first shown wins) = 0.4306` — the judge mildly prefers the *second*
+response, opposite in sign to the +1.45 to +2.68 logits recorded for the old harness and far
+weaker. Different prompt format, so a difference is expected, but the recorded value was not
+transferable and should not be trusted for a third format. Averaging both orders handles it
+regardless.
+
+The judge is Qwen2.5-7B-Instruct scoring Qwen2.5-0.5B, same family, so self-preference is
+present — but both arms are the same policy, so it cancels. It is also noisy in absolute terms
+(64% self-consistency across orders), which is why +0.3335 is a floor on how well the RM margin
+tracks quality rather than a ceiling.
+
+The allocator logged a recovered OOM at batch ~11. Batch 8 of ~1,000-token inputs alongside a
+15.2 GiB model is near the limit of a 23.8 GiB card; use batch 6 on a rerun.
+
+### Two environment traps this run hit
+
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` **kills model loading on this box.**
+Expandable segments take CUDA's virtual-memory path, which queries peer access across devices
+and calls `nvmlInit` — and NVML is the broken component here (kernel module 580.178.04 against
+NVML 580.196). It fails inside `.to("cuda")` with an internal PyTorch assert that names
+`PeerToPeerAccess.cpp` and says to report a bug, which sends you in the wrong direction. CUDA
+itself is fine; only NVML is dead. Drop the flag, which buys nothing for fixed-shape inference
+anyway. A reboot fixes the underlying mismatch.
+
+`accelerate` is not installed in `gym`, so `device_map={"": 0}` raises. Load on CPU and
+`.to("cuda")`.
 
 ---
 
@@ -884,11 +997,12 @@ real improvement needs the pairwise judge, which is not yet run.
   chosen-logprob suppression measured in §9.
 - ~~**Stage 2 follow-up:** train an explicit RM on the same pairs as a baseline for DPO's
   implicit reward.~~ Done 2026-12-04, §9b. It wins by 0.12 raw and by nothing length-controlled.
-- **Stage 2b follow-up:** judge the best-of-n outputs. §9c's +2.11 reward gain is the RM scoring
-  itself; the judge-free proxies all improve but none is quality. Generations are on disk in
-  `DPO/bon_out/`. The §12-era judge harness did not survive, so this is a rebuild — and it needs
-  ties scored 0.5, the verdict token `": A"` rather than bare `A`, and forward/reverse ordering
-  to cancel a position bias of +1.45 to +2.68 logits.
+- ~~Judge the best-of-n outputs.~~ **Done, §9d**: 0.669 win rate for best-of-32, null control
+  0.469, and the RM margin predicts the verdict at r = +0.33. `DPO/bon_judge.py` is the rebuilt
+  harness; it is reusable for any A/B over two generation sets.
+- **Next judge run, if wanted:** the ten DPO arms against SFT, which have never been judged —
+  only RM-scored and self-scored. `bon_judge.py` needs only a different pair of generation sets.
+  That would make stage 2 and stage 2b comparable on the same instrument.
 - **Stage 2b follow-up (demoted by §9c):** the length-reweighted RM arm — stratified weights of
   0.85–1.22, discards no data, ~55 min. It separates imbalance from shortcut learning, but §9c
   shows the bias does not manifest under the optimisation pressure actually applied, so this
