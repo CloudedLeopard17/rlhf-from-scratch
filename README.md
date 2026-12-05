@@ -403,6 +403,29 @@ win rate is 0.600 where the RM was barely confident and 0.750 where it was confi
 scalar tracks quality that a 7B judge independently recognises, which is the one claim the
 +1.744 could never have supported.
 
+**And the gain survives on a policy that is already aligned.** Repeating the whole thing on the
+best DPO arm, judged on the same 140 prompts through the same harness:
+
+| comparison | win rate | z |
+|---|---|---|
+| SFT best-of-32 vs SFT n=1 | 0.6681 | +7.15 |
+| **DPO best-of-32 vs DPO n=1** | **0.6350** | **+5.59** |
+| DPO n=1 vs SFT n=1 | 0.6461 | +6.04 |
+| **DPO best-of-32 vs SFT n=1** | **0.7662** | **+12.99** |
+| null control | 0.4701 | −1.30 |
+
+Filtering against the RM still buys a large, significant improvement after DPO has optimised on
+the same preference data, and paired against the SFT-side gain the difference is −0.033 ± 0.033.
+So the RM carries signal the DPO objective never extracted, rather than merely repairing the SFT
+policy's failure modes — which is what makes PPO against it worth running. Treating the win rates
+as Bradley-Terry logits, chaining the measured gains predicts 0.761 against 0.767 observed.
+
+Two things to hold alongside it. DPO made the policy 17% more verbose and *less* likely to
+terminate (288 vs 246 tokens, 0.534 vs 0.665) — textbook DPO length inflation, visible before any
+scoring. And its pool is censored at 46.6% against SFT's 33.5%, so more of best-of-n's value on
+the DPO side is termination repair, which means −0.033 is better read as an upper bound on how
+well the gains stack than as proof they stack perfectly.
+
 ### Two architecture details that are not cosmetic
 
 **The head must have `bias=False`.** The bias has *exactly* zero gradient under a
@@ -435,6 +458,7 @@ DPO/rm_base_train.py         stage 2b: the base-initialised arm (the one to use)
 DPO/bon_generate.py          stage 2b: best-of-n sampling from the SFT policy
 DPO/bon_score.py             stage 2b: score the pool, exact best-of-k order statistics
 DPO/bon_judge.py             stage 2b: pairwise judge with a null control, both orders
+DPO/bon_judge_cross.py       stage 2b: the SFT/DPO x n=1/best-of-32 grid
 RLHF_HANDOFF.md              full working notes and every measurement, per stage
 ```
 

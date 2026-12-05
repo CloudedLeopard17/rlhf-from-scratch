@@ -1023,6 +1023,98 @@ anyway. A reboot fixes the underlying mismatch.
 
 ---
 
+## 9e. Does best-of-n stack with DPO, or overlap with it? (2026-12-05)
+
+The question §9d left: best-of-32 beats a single SFT sample at 0.669, but SFT is a weak policy
+with obvious failure modes. If the RM is only repairing those, DPO already did that job and PPO
+against the RM would mostly re-extract gains in hand. If the gain survives on an aligned policy,
+the RM carries signal the DPO objective never reached.
+
+A 2x2 over {SFT, DPO} x {n=1, best-of-32}, same 140 prompts, one judge, one harness.
+`DPO/bon_judge_cross.py` reuses `bon_judge.py`'s primitives unchanged so §9d stays reproducible
+from that file alone. DPO arm is `dpo_policy.pth`, the lr 5e-7 run, best of the ten on the judge.
+
+### The generations alone say something
+
+| | n=1 length | terminates | hit the 400-token cap |
+|---|---|---|---|
+| SFT | 246.1 | 0.6652 | 0.335 |
+| **DPO** | **287.5** | **0.5337** | **0.466** |
+
+DPO made the policy 17% more verbose and *less* likely to finish a response. That is the
+classic DPO length inflation, visible before anything is scored, and it matters for reading
+everything below: the DPO pool is more heavily right-censored, so it holds more truncated
+completions for best-of-n to select away from.
+
+### Reward (circular, included for completeness)
+
+| | n=1 | best-of-32 | gain | length | terminates |
+|---|---|---|---|---|---|
+| SFT (§9c) | −0.367 | +1.744 | +2.111 | 246 → 219 | 0.665 → 0.786 |
+| DPO | **+0.717** | **+2.406** | +1.690 | 288 → 258 | 0.534 → 0.736 |
+
+RM-base rates DPO's raw samples 1.08 above SFT's — independent corroboration of the stage-2
+sweep from a model that never saw these generations, and the one use of the reward scale that
+is not circular, since no selection was done on it here.
+
+§9c's length finding replicates on a different policy and slightly more strongly: median
+within-prompt `dR/dtoken` among terminated samples is **−0.00146** (SFT gave −0.00123) against
+the +0.00282 tie-pair slope. Same opposite sign, independently derived.
+
+### The judge
+
+| comparison | win rate | SE | z |
+|---|---|---|---|
+| SFT-bo32 vs SFT-n1 (§9d replication) | 0.6681 | 0.0235 | +7.15 |
+| **DPO-bo32 vs DPO-n1** | **0.6350** | 0.0242 | **+5.59** |
+| DPO-n1 vs SFT-n1 | 0.6461 | 0.0242 | +6.04 |
+| **DPO-bo32 vs SFT-n1** (both applied) | **0.7662** | 0.0205 | **+12.99** |
+| null control | 0.4701 | 0.0231 | −1.30 |
+
+**Best-of-n still works on an aligned policy**: 0.6350, z = +5.59. Paired against the SFT-side
+gain the difference is **−0.0332 ± 0.0330, z = −1.00** — no detectable overlap at this sample
+size. Applying both reaches **0.766** over raw SFT.
+
+A free reproducibility check fell out of rerunning §9d's comparison inside this harness at batch
+6 instead of 8: 0.6681 against 0.6694, and the null at 0.4701 against 0.4694. So ~0.001 is the
+numerical floor from bf16 kernels and batch-dependent padding, which is well under the 0.023 SE
+and means nothing in §9d hinged on batch size.
+
+### Do the gains compose?
+
+Treating each win rate as a Bradley-Terry logit and bootstrapping over prompts (20,000 resamples):
+
+| | logit | as win rate |
+|---|---|---|
+| stacked, observed | 1.189 | 0.767 |
+| additive, chaining the DPO-side BoN gain | 1.158 [0.94, 1.38] | 0.761 |
+| additive, assuming the SFT-side gain transfers | 1.305 [0.96, 1.65] | 0.787 |
+
+Chaining along the path actually taken (SFT-n1 → DPO-n1 → DPO-bo32) predicts 0.761 against 0.767
+observed — additivity holds almost exactly. Assuming the SFT-measured gain transfers unchanged
+overshoots by 0.116 logits, with a confidence interval that still includes zero.
+
+### What this licenses, and the honest weakness
+
+**PPO against RM-base is now motivated.** The RM improves a policy that has already been
+optimised on the same preference data, which is the thing §9d could not show. 0.766 is the
+number PPO has to beat, and it comes from 2.5 nats and no training at all.
+
+The weakness runs in a specific direction and should not be glossed. DPO's pool is censored at
+46.6% against SFT's 33.5%, and best-of-n picks terminated completions, which the judge prefers
+for reasons that are about completeness rather than quality. That termination repair is a larger
+share of the DPO-side gain than of the SFT-side one, so the non-termination part of best-of-n's
+value on DPO is smaller than 0.6350 suggests. The −0.033 is therefore better read as an upper
+bound on how well the gains stack than as evidence they stack perfectly. The claim that survives
+is the weaker and sufficient one: filtering an aligned policy against this RM is a real,
+large-z improvement, not a repair job on SFT.
+
+Unchanged: everything here is still inside the policy's support at 2.5 nats, so none of it
+licenses PPO's 27. Raising the generation cap would need the RM's 1,024-token window raised with
+it, and would reduce the censoring asymmetry that limits this section.
+
+---
+
 ## 10. Open / deferred
 
 - Alternative stage-1 policy: the **41 M TinyStories model**, already in-distribution for its
@@ -1042,15 +1134,12 @@ anyway. A reboot fixes the underlying mismatch.
 - ~~Judge the best-of-n outputs.~~ **Done, §9d**: 0.669 win rate for best-of-32, null control
   0.469, and the RM margin predicts the verdict at r = +0.33. `DPO/bon_judge.py` is the rebuilt
   harness; it is reusable for any A/B over two generation sets.
-- **Next judge run, if wanted:** best-of-32 against RM-base on top of the *DPO* policy, rather
-  than the SFT policy. `bon_generate.py` needs only a different checkpoint; about 20 minutes
-  end to end. It answers whether the two gains stack or overlap, which decides the PPO question
-  below on evidence: if best-of-n adds nothing to an already-aligned policy, then the RM's signal
-  was largely "repair the SFT policy's failure modes" — the same thing DPO did — and PPO would
-  mostly re-extract gains already in hand.
-
-  (An earlier revision of this entry claimed the DPO arms had never been judged. That was wrong —
-  see the correction below.)
+- ~~Best-of-32 on top of the DPO policy.~~ **Done, §9e**: 0.635 win rate for best-of-32 over
+  DPO's own samples (z = +5.59), 0.766 for both together over raw SFT, and no detectable overlap
+  between the two gains. PPO against RM-base is motivated; 0.766 is the bar.
+- **Raise the generation cap**, if §9e is pushed further. 46.6% of DPO samples hit 400 tokens
+  against 33.5% of SFT's, and that asymmetry is the main limit on §9e's stacking claim. It needs
+  the RM's 1,024-token window raised too, since prompt + completion must fit.
 - **Stage 2b follow-up (demoted by §9c):** the length-reweighted RM arm — stratified weights of
   0.85–1.22, discards no data, ~55 min. It separates imbalance from shortcut learning, but §9c
   shows the bias does not manifest under the optimisation pressure actually applied, so this

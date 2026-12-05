@@ -26,15 +26,27 @@ right-padding would put pad tokens between the prompt and the first generated to
 
 Prompts are drawn from `test_prefs`, held out from every arm in stages 2 and 2b.
 """
-import json, os, time
+import json, os, sys, time
 import numpy as np
 import torch
 from datasets import load_dataset
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SFT_CKPT = os.path.join(HERE, "model_states_dpo_sft", "sft_policy.pth")
 OUT_DIR = os.path.join(HERE, "bon_out")
+
+# Which policy to sample from. argv[1], defaulting to sft so the committed
+# gens.json stays reproducible by a bare invocation.
+#   sft -> the stage-2 SFT checkpoint, the arm used in HANDOFF 9c/9d
+#   dpo -> dpo_policy.pth, i.e. the lr 5e-7 run, best of the ten arms on the judge
+CKPTS = {
+    "sft": os.path.join(HERE, "model_states_dpo_sft", "sft_policy.pth"),
+    "dpo": os.path.join(HERE, "model_states_dpo", "dpo_policy.pth"),
+}
+POLICY = sys.argv[1] if len(sys.argv) > 1 else "sft"
+assert POLICY in CKPTS, f"policy must be one of {sorted(CKPTS)}, got {POLICY!r}"
+CKPT = CKPTS[POLICY]
+OUT_NAME = "gens.json" if POLICY == "sft" else f"gens_{POLICY}.json"
 
 N_PROMPTS = 150      # before the prompt-length filter below; 140 survived
 N_SAMPLES = 32       # pool size per prompt; the best-of-k curve is derived from it
@@ -70,11 +82,11 @@ def main():
           f"median {int(np.median([p['n_pref'] for p in prompts]))}", flush=True)
 
     model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", dtype=torch.bfloat16)
-    sd = torch.load(SFT_CKPT, map_location="cpu")["model_state_dict"]
+    sd = torch.load(CKPT, map_location="cpu")["model_state_dict"]
     model.load_state_dict({k: v.to(torch.bfloat16) for k, v in sd.items()})
     model.to(dev).eval()
     model.config.use_cache = True
-    print("SFT policy loaded (bf16)", flush=True)
+    print(f"{POLICY} policy loaded (bf16) from {os.path.relpath(CKPT, HERE)}", flush=True)
 
     tok.padding_side = "left"    # required for batched decoder-only generation
     recs, t0 = [], time.time()
@@ -103,7 +115,7 @@ def main():
             print(f"  {pi+1}/{len(prompts)} prompts  {el/60:.1f} min  "
                   f"eta {el/(pi+1)*(len(prompts)-pi-1)/60:.1f} min", flush=True)
 
-    path = os.path.join(OUT_DIR, "gens.json")
+    path = os.path.join(OUT_DIR, OUT_NAME)
     json.dump(recs, open(path, "w"))
     lens = np.array([s["ntok"] for r in recs for s in r["samples"]])
     term = np.array([s["term"] for r in recs for s in r["samples"]])

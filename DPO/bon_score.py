@@ -22,7 +22,7 @@ Do not quote the per-k table restricted to terminated samples: the usable prompt
 shrinks with k (only 96 of 140 prompts have >=16 terminated samples), so those columns are
 not comparable across k. The within-prompt slope and correlation are per-prompt and immune.
 """
-import json, math, os, time
+import json, math, os, sys, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -32,6 +32,12 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 HERE = os.path.dirname(os.path.abspath(__file__))
 RM_CKPT = os.path.join(HERE, "model_states_dpo_rm_base", "best_model.pth")
 OUT_DIR = os.path.join(HERE, "bon_out")
+
+# Which generation set to score. argv[1], defaulting to sft so a bare invocation
+# reproduces the committed scored.npz.
+POLICY = sys.argv[1] if len(sys.argv) > 1 else "sft"
+GENS = "gens.json" if POLICY == "sft" else f"gens_{POLICY}.json"
+SCORED = "scored.npz" if POLICY == "sft" else f"scored_{POLICY}.npz"
 BUDGET = 65536       # scoring is forward-only, so a larger token budget than training
 RM_WINDOW = 1024
 BETA_TIES = 0.00282  # reward/token measured on annotator-tie pairs; see section 13
@@ -76,7 +82,8 @@ def main():
     tok.eos_token = "<|im_end|>"
     pad = tok.pad_token_id
 
-    recs = json.load(open(os.path.join(OUT_DIR, "gens.json")))
+    recs = json.load(open(os.path.join(OUT_DIR, GENS)))
+    print(f"policy={POLICY}  reading {GENS}  writing {SCORED}")
     n_prompt, n_pool = len(recs), len(recs[0]["samples"])
     print(f"{n_prompt} prompts x {n_pool} samples")
 
@@ -136,7 +143,7 @@ def main():
         L[f["pi"], f["si"]] = f["ntok"]
         T_[f["pi"], f["si"]] = f["term"]
         Rp[f["pi"], f["si"]] = f["rep"]
-    np.savez(os.path.join(OUT_DIR, "scored.npz"), R=R, L=L, T=T_, Rep=Rp)
+    np.savez(os.path.join(OUT_DIR, SCORED), R=R, L=L, T=T_, Rep=Rp)
 
     print("\n" + "=" * 74)
     print("BEST-OF-n AGAINST RM-base")

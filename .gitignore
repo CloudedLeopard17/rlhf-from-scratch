@@ -16,3 +16,4 @@ __pycache__/
 
 # Best-of-n generations (5.6 MB, regenerable in ~16 min by DPO/bon_generate.py)
 DPO/bon_out/gens.json
+DPO/bon_out/gens_dpo.json
