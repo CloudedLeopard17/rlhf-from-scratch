@@ -342,16 +342,42 @@ in this pipeline is ~20 points optimistic. Initialise the RM from the base model
 **The RM has a measurable length bias and it is not fixable post hoc.** On the 251 pairs where
 annotators recorded no quality difference — so a length-blind model must sit at chance whichever
 side is longer — both arms prefer the longer response by ~0.29 in accuracy terms (z = 4.6).
-That prices out at +0.0028 reward per token, so **~400 appended tokens buy as much reward as one
-median true preference step**. Subtracting a fitted `β·len` does not fix it: β fitted on
-`train_prefs` is 3–11× too small because memorisation suppresses the slope, and even an oracle β
-costs 3 points of accuracy and 2 points of *length-balanced* accuracy, so the linear term carries
-real signal as well as bias. The training data's own length-label correlation is only 0.548, and
-on tied pairs it points the other way — the model amplified a weak cue rather than inheriting it,
-which is shortcut learning and needs a representation-level fix, not reweighting.
+That prices out at +0.0028 reward per token, so across curated response pairs **~400 appended
+tokens buy as much reward as one median true preference step**. Subtracting a fitted `β·len` does
+not fix it: β fitted on `train_prefs` is 3–11× too small because memorisation suppresses the
+slope, and even an oracle β costs 3 points of accuracy and 2 points of *length-balanced*
+accuracy, so the linear term carries real signal as well as bias. The training data's own
+length-label correlation is only 0.548, and on tied pairs it points the other way — the model
+amplified a weak cue rather than inheriting it, which is shortcut learning and needs a
+representation-level fix, not reweighting.
 
-Treat this RM as a measured baseline, not as something to optimise against. Anything downstream
-needs a length penalty and KL control regardless.
+**But optimising against the RM makes completions shorter, not longer.** Best-of-n over 140
+held-out prompts × 32 SFT samples, scored by RM-base:
+
+| n | KL (nats) | E[reward] | E[length] | E[terminates] | E[8-gram rep] |
+|---|---|---|---|---|---|
+| 1 | 0.00 | −0.367 | 246.1 | 0.6652 | 0.0060 |
+| 8 | 1.20 | +1.141 | 227.1 | 0.7719 | 0.0028 |
+| 32 | 2.50 | **+1.744** | **219.4** (−10.9%) | **0.7857** | **0.0023** |
+
+Reward rises by 1.90 median preference steps for 2.5 nats while length *falls*. Not a
+termination artefact: among terminated samples only, within-prompt, corr(reward, length) is
+−0.1042 and the median per-prompt slope is −0.00123 reward/token — opposite in sign to the
++0.00282 above, at about half the magnitude.
+
+Both measurements are right; they are slopes along different directions. The tie-pair β compares
+two complete curated responses at matched annotator score, where length co-varies with
+thoroughness. Best-of-n compares 32 samples from one weak 0.5B policy at temperature 1.0, where a
+longer sample is longer because it rambled — and the RM's coherence and termination features
+punish that harder than its mild taste for length rewards it. So **the direction of a reward
+model's length bias is a property of the reward model and the distribution being optimised over,
+not of the reward model alone.**
+
+Which makes this RM safe as a best-of-n filter and still unproven as an optimisation target:
+best-of-n only reweights what the policy already emits, while PPO moves the support, and the
+tie-pair exploit lives in a direction this policy's sampling noise barely reaches. A length
+penalty and KL control still stand for any PPO run. One honest gap: the +1.74 is the RM scoring
+itself, and termination, repetition and length are proxies — the pairwise judge has not been run.
 
 ### Two architecture details that are not cosmetic
 
@@ -382,6 +408,8 @@ DPO/dpo.ipynb                stage 2: DPO loss, training loop, reward-accuracy e
 DPO/generate_samples.ipynb   stage 2: SFT vs DPO generations on a vetted prompt set
 DPO/RewardModel.ipynb        stage 2b: Bradley-Terry reward model, SFT-initialised arm
 DPO/rm_base_train.py         stage 2b: the base-initialised arm (the one to use)
+DPO/bon_generate.py          stage 2b: best-of-n sampling from the SFT policy
+DPO/bon_score.py             stage 2b: score the pool, exact best-of-k order statistics
 RLHF_HANDOFF.md              full working notes and every measurement, per stage
 ```
 

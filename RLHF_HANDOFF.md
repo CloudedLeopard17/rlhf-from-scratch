@@ -733,6 +733,12 @@ inheriting it. That is shortcut learning; stratified reweighting needs weights o
 and should be expected to do little. Next diagnostic is that reweighted arm, then an adversarial
 length head if it confirms.
 
+**Read §9c before acting on any of this.** Best-of-n against this RM makes completions
+*shorter*, not longer. The slope above is measured across curated response pairs; along a
+policy's own sampling noise it has the opposite sign, so the direction of the bias is a
+property of the distribution being optimised over and not of the reward model. The reweighting
+diagnostic is therefore lower priority than this subsection implies.
+
 ### Four things worth knowing before rerunning this
 
 **The head bias has exactly zero gradient.** Measured `|grad b| = 0.0e+00` against
@@ -768,6 +774,100 @@ RM-base-minus-RM-sft difference, which is consistent with that being nothing.
 
 ---
 
+## 9c. Best-of-n against the reward model (2026-12-04)
+
+First use of the RM as a *reward* rather than a classifier, and the cheapest available probe of
+whether optimising against it finds the length bias §9b measured. 140 held-out `test_prefs`
+prompts, 32 samples each from the SFT policy, scored by RM-base. 4,480 completions, 15.6 min to
+generate and 30 s to score. `DPO/bon_generate.py` and `DPO/bon_score.py`.
+
+Sampling is temperature 1.0 / top_p 1.0 / top_k 0 — pure policy sampling, so best-of-n's KL from
+the base policy is exactly `log n − (n−1)/n` and the KL column below is comparable to stage 1's
+27-nat PPO budget. One pool of 32 is generated per prompt and every best-of-k is derived from it
+by exact order statistics (a sample at ascending rank r is the maximum of `C(r−1, k−1)` of the
+`C(32, k)` subsets), so the whole curve costs one n=32 run and carries no Monte-Carlo error.
+
+| n | KL (nats) | E[reward] | E[length] | vs n=1 | E[terminates] | E[8-gram rep] |
+|---|---|---|---|---|---|---|
+| 1 | 0.00 | −0.367 | 246.1 | — | 0.6652 | 0.0060 |
+| 2 | 0.19 | +0.272 | 236.3 | −9.8 | 0.7106 | 0.0045 |
+| 4 | 0.64 | +0.756 | 230.9 | −15.3 | 0.7452 | 0.0035 |
+| 8 | 1.20 | +1.141 | 227.1 | −19.0 | 0.7719 | 0.0028 |
+| 16 | 1.84 | +1.465 | 222.9 | −23.3 | 0.7908 | 0.0024 |
+| 32 | 2.50 | **+1.744** | **219.4** | **−26.8** | **0.7857** | **0.0023** |
+
+**Length goes down.** Reward rises +2.111 — 1.90 median preference steps — while completions get
+**10.9% shorter**, terminate 12 points more often and repeat 2.6× less. Length accounts for −4%
+of the reward gain: it worked against it. §9b's slope predicted the opposite.
+
+### It is not a termination artefact
+
+33.5% of samples hit the 400-token cap, and the RM penalises unterminated text by 0.899 reward
+(−0.965 against −0.066), so "shorter" is partly "terminated". But restricted to terminated
+samples only, within-prompt so each prompt is its own control:
+
+| | value |
+|---|---|
+| corr(reward, length), all samples | −0.2163 |
+| corr(reward, length), terminated only | **−0.1042** |
+| median within-prompt dR/dtoken | **−0.00123** |
+| prompts with a positive slope | 42.3% of 130 |
+| β on quality-matched tie pairs (§9b) | **+0.00282** |
+
+The sign flips, at roughly half the magnitude.
+
+Do not quote the per-k table restricted to terminated samples: only 96 of 140 prompts have ≥16
+terminated samples, so the usable prompt set changes with k. The within-prompt slope and
+correlation above are per-prompt and immune to that.
+
+### Why both measurements are right
+
+They are slopes along different directions in input space, and the RM's derivative has opposite
+sign along them.
+
+§9b's β compares two *different, complete, curated* responses at matched annotator score. Along
+that axis length co-varies with thoroughness, worked examples and formatting — attributes that
+genuinely accompany length in UltraFeedback and that the RM learned to reward.
+
+Best-of-n compares 32 samples from *one weak 0.5B policy at temperature 1.0*. Along that axis a
+longer sample is longer because it rambled or failed to wrap up, and the RM's coherence and
+termination features correctly punish it — which dominates its mild taste for length.
+
+So **the direction of a reward model's length bias is a property of the reward model and the
+distribution being optimised over, not of the reward model alone.** §9b's β was extrapolated to
+optimisation pressure and described as a lower bound; it is not a bound in either direction, it
+is a different quantity.
+
+### What this licenses
+
+**Licensed:** best-of-n against RM-base is a real improvement on every axis measurable without a
+judge, for 2.5 nats. The RM is useful, not merely measurable. (The n=1 8-gram repetition of
+0.60% is far below §9's 4.7% for SFT because that figure came from the vetted prompt set, which
+deliberately includes out-of-competence prompts that induce looping; these are random
+`test_prefs` prompts.)
+
+**Not licensed:** PPO. The KL here is 2.50 nats against stage 1's 27, and more importantly
+best-of-n can only reweight samples the policy already emits — it explores strictly inside the
+policy's support, while PPO moves the support. §9b's exploit lives along the curated-response
+length axis, a direction this policy's sampling noise barely reaches and that best-of-n
+therefore cannot probe. A policy free to move can.
+
+Together: **safe as a filter, unproven as an optimisation target.** The length penalty and KL
+control §9b recommends still stand for any PPO run; the evidence for them is just no longer the
+β extrapolation.
+
+### Two caveats
+
+Length is right-censored at the 400-token cap. Censoring compresses any preference for longer, so
+−26.8 tokens is conservative *against* the finding. Lifting the cap needs the RM's 1,024-token
+window raised too, since prompt + completion must fit.
+
+The reward gain is the RM's own opinion of itself, which is circular. Termination, repetition and
+length all move the right way, but none of them is quality. Whether the +2.11 corresponds to a
+real improvement needs the pairwise judge, which is not yet run.
+
+---
+
 ## 10. Open / deferred
 
 - Alternative stage-1 policy: the **41 M TinyStories model**, already in-distribution for its
@@ -784,9 +884,15 @@ RM-base-minus-RM-sft difference, which is consistent with that being nothing.
   chosen-logprob suppression measured in §9.
 - ~~**Stage 2 follow-up:** train an explicit RM on the same pairs as a baseline for DPO's
   implicit reward.~~ Done 2026-12-04, §9b. It wins by 0.12 raw and by nothing length-controlled.
-- **Stage 2b follow-up:** the length-reweighted RM arm, as a diagnostic — stratified weights of
-  0.85–1.22, discards no data, ~55 min. It separates imbalance from shortcut learning and
-  decides whether an adversarial length head is needed (§9b).
+- **Stage 2b follow-up:** judge the best-of-n outputs. §9c's +2.11 reward gain is the RM scoring
+  itself; the judge-free proxies all improve but none is quality. Generations are on disk in
+  `DPO/bon_out/`. The §12-era judge harness did not survive, so this is a rebuild — and it needs
+  ties scored 0.5, the verdict token `": A"` rather than bare `A`, and forward/reverse ordering
+  to cancel a position bias of +1.45 to +2.68 logits.
+- **Stage 2b follow-up (demoted by §9c):** the length-reweighted RM arm — stratified weights of
+  0.85–1.22, discards no data, ~55 min. It separates imbalance from shortcut learning, but §9c
+  shows the bias does not manifest under the optimisation pressure actually applied, so this
+  matters only if PPO against the RM goes ahead.
 - **Stage 2b follow-up:** hold out a slice of annotator-tie pairs permanently. It is the only
   confound-free probe of the length bias, and §9b shows fitting anything on in-sample ties gives
   an answer 3-11× wrong.
