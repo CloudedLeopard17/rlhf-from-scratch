@@ -966,6 +966,48 @@ tracks quality rather than a ceiling.
 The allocator logged a recovered OOM at batch ~11. Batch 8 of ~1,000-token inputs alongside a
 15.2 GiB model is near the limit of a 23.8 GiB card; use batch 6 on a rerun.
 
+### Correction: the stage-2 arms were already judged
+
+Written 2026-12-05, after §9d had been committed. §10 previously said the ten DPO arms had never
+been judged. That is false. `RLHF-notes/data/judge/judge_local.json` holds 500-prompt comparisons
+with forward/reverse ordering, tie rates, position bias and per-pair order consistency, plus
+`judge_length_control.json` with a separate length-balanced win rate. Only the harness *script*
+was lost; its outputs survived and I did not look for them before asserting otherwise.
+
+| pairing | win rate | ties | net logit | pos bias |
+|---|---|---|---|---|
+| `dpo_lr5e-7` vs sft | **0.683** | 0.026 | +1.524 | 1.45 |
+| `rpo_a0.2` vs sft | 0.667 | 0.082 | +1.229 | 1.50 |
+| `dpo_lr1e-7` vs sft | 0.647 | 0.070 | +1.368 | 1.62 |
+| `lam_r_0.6` vs sft | 0.621 | 0.078 | +1.209 | 1.59 |
+| `rpo_a1.0` vs `lam_r_0.6` | 0.546 | 0.224 | +0.110 | 2.68 |
+| `rpo_a0.2` vs `dpo_lr5e-7` | 0.446 | 0.076 | −0.322 | 2.42 |
+| `lam_r_0.6` vs `dpo_lr1e-7` | 0.468 | 0.128 | −0.180 | 2.36 |
+| `lam_r_0.6` vs `dpo_lr5e-7` | 0.434 | 0.056 | −0.349 | 2.17 |
+
+The bottom rows are the independent confirmation that the λ reweighting failed: the λ arm loses
+to plain DPO on the judge, not only on reward accuracy.
+
+**What the comparison is worth, and where it stops.** Put the best DPO arm beside §9d:
+
+| | judge win rate over SFT | training cost |
+|---|---|---|
+| DPO (`lr 5e-7`), full fine-tune | 0.683 (n=500) | a ten-arm sweep |
+| best-of-32 against RM-base | 0.669 (n=140) | none |
+
+Best-of-32 at inference time, with no policy training, buys roughly what the whole DPO run
+bought. Not strictly comparable: different prompt sets (DPO's 500 come from the vetted set, which
+deliberately includes out-of-competence prompts that induce looping; §9d's 140 are random
+`test_prefs`), different scoring conventions, and best-of-32 costs 32x inference where DPO costs
+nothing at serve time. Treat it as an order-of-magnitude statement, not a measured tie. Running
+both on one prompt set with one harness would settle it and is cheap, but has not been done.
+
+Also worth keeping, since the harness vanished once: the old harness reported order consistency
+of 0.32–0.55 and position bias of 1.45–2.68 logits favouring the *first* response, where §9d's
+format gives 0.643 consistency and a mild preference for the *second*. Position bias is a
+property of the prompt format, not of the judge model, and no recorded value transfers to a new
+format.
+
 ### Two environment traps this run hit
 
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` **kills model loading on this box.**
@@ -1000,9 +1042,15 @@ anyway. A reboot fixes the underlying mismatch.
 - ~~Judge the best-of-n outputs.~~ **Done, §9d**: 0.669 win rate for best-of-32, null control
   0.469, and the RM margin predicts the verdict at r = +0.33. `DPO/bon_judge.py` is the rebuilt
   harness; it is reusable for any A/B over two generation sets.
-- **Next judge run, if wanted:** the ten DPO arms against SFT, which have never been judged —
-  only RM-scored and self-scored. `bon_judge.py` needs only a different pair of generation sets.
-  That would make stage 2 and stage 2b comparable on the same instrument.
+- **Next judge run, if wanted:** best-of-32 against RM-base on top of the *DPO* policy, rather
+  than the SFT policy. `bon_generate.py` needs only a different checkpoint; about 20 minutes
+  end to end. It answers whether the two gains stack or overlap, which decides the PPO question
+  below on evidence: if best-of-n adds nothing to an already-aligned policy, then the RM's signal
+  was largely "repair the SFT policy's failure modes" — the same thing DPO did — and PPO would
+  mostly re-extract gains already in hand.
+
+  (An earlier revision of this entry claimed the DPO arms had never been judged. That was wrong —
+  see the correction below.)
 - **Stage 2b follow-up (demoted by §9c):** the length-reweighted RM arm — stratified weights of
   0.85–1.22, discards no data, ~55 min. It separates imbalance from shortcut learning, but §9c
   shows the bias does not manifest under the optimisation pressure actually applied, so this
